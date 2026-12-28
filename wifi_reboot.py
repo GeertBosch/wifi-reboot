@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Restart a Google/Nest Wifi mesh through the (unofficial) Google Home cloud API.
+
+  setup      one-time Google sign-in, saves a token
+  check      sign in and list the network; does not restart anything
+  test       mesh test: speed between the main router and each point (~1 min)
+  monitor    list the devices online, then log joins, leaves and moves until
+             Ctrl-C; --once to only list, --all to also log offline entries
+             appearing in and disappearing from Google's list
+  reboot     restart the whole network now
+  install    run every night at 03:00 (launchd); --hour to change
+  uninstall  remove the nightly job
+
+API details from github.com/joep1000/nest-rebooter and
+github.com/djtimca/googlewifi-api (both MIT).
+"""
+import argparse
+import getpass
+import json
+import os
+import plistlib
+import secrets
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import gpsoauth
+import requests
+
+HERE = Path(__file__).resolve().parent
+CONFIG = Path.home() / ".config/wifi-reboot/config.json"
+LOG = Path.home() / "Library/Logs/wifi-reboot.log"
+LABEL = "local.wifi-reboot"
+PLIST = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
+API = "https://googlehomefoyer-pa.googleapis.com/v2"
+VENDOR_URL = "https://www.wireshark.org/download/automated/data/manuf"
+VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
+ROUTER_STATUS = "http://192.168.86.1/api/v1/status"
+# macOS runs a missed job when the Mac next wakes. Never let that turn into a
+# mid-morning restart: scheduled runs only act this long after the set hour.
+WINDOW_MINUTES = 90
+
+
+class Failure(Exception):
+    pass
+
+
+def log(msg):
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+
+
+def load():
+    try:
+        return json.loads(CONFIG.read_text())
+    except FileNotFoundError:
+        raise Failure("Not set up yet. Run: ./wifi-reboot setup")
+
+
+def save(cfg):
+    CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = CONFIG.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(cfg, f, indent=2)
+    tmp.replace(CONFIG)
+
+
+def access_token(cfg):
+    res = gpsoauth.perform_oauth(
+        cfg["email"], cfg["master_token"], cfg["android_id"],
+        service="oauth2:https://www.googleapis.com/auth/accesspoints",
+        app="com.google.android.apps.chromecast.app",
+        client_sig="24bb24c05e47e0aefa68a58a766179d9b613a600",
+    )
+    if "Auth" not in res:
+        raise Failure(f"Google rejected the saved sign-in ({res.get('Error', 'unknown')}). "
+                      "Run setup again.")
+    return res["Auth"]
+
+
+def api(method, path, token, body=None):
+    r = requests.request(method, API + path, timeout=30,
+                         headers={"Authorization": f"Bearer {token}"},
+                         json=(body or {}) if method == "POST" else None)
+    if r.status_code != 200:
+        raise Failure(f"Google API: {method} returned HTTP {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+def point_name(ap):
+    other = ap.get("accessPointSettings", {}).get("accessPointOtherSettings", {})
+    name = other.get("roomData", {}).get("name") or other.get("apName") or "unnamed"
+    return name.strip()
+
+
+def networks(token):
+    out = []
+    for g in api("GET", "/groups?prettyPrint=false", token).get("groups", []):
+        points = []
+        for ap in g.get("accessPoints", []):
+            points.append(point_name(ap))
+        out.append({"id": g["id"], "points": points})
+    return out
+
+
+def router_uptime():
+    """Seconds since the main router booted, or None if it can't be read."""
+    # curl, because macOS blocks Python from local devices in background jobs.
+    res = subprocess.run(["/usr/bin/curl", "-s", "-m", "4", ROUTER_STATUS],
+                         capture_output=True, text=True)
+    try:
+        return json.loads(res.stdout)["system"]["uptime"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def online():
+    try:
+        requests.head("https://www.google.com/generate_204", timeout=5)
+        return True
+    except requests.RequestException:
+        return False
+
+
+def wait_for(check, seconds, every=5):
+    end = time.monotonic() + seconds
+    while True:
+        if check():
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(every)
+
+
+def cmd_setup(_):
+    print("""
+1. In a private browser window open  https://accounts.google.com/EmbeddedSetup
+2. Sign in with a Google account that is an Admin of your home in Google Home.
+   Click "I agree". The page may then hang; that is expected.
+3. Open the developer tools (Chrome: Cmd-Option-I), Application > Cookies >
+   accounts.google.com, and copy the value of "oauth_token" (oauth2_4/...).
+   It works once and expires within minutes.
+""")
+    email = input("Google account email: ").strip()
+    cookie = getpass.getpass("oauth_token (hidden while you paste): ").strip().strip("\"'")
+    cfg = {"email": email, "android_id": secrets.token_hex(8)}
+    res = gpsoauth.exchange_token(email, cookie, cfg["android_id"])
+    if "Token" not in res:
+        raise Failure(f"Google refused the token ({res.get('Error', 'unknown')}). "
+                      "Repeat the steps for a fresh one.")
+    cfg["master_token"] = res["Token"]
+    found = networks(access_token(cfg))
+    if not found:
+        raise Failure("Signed in, but this account sees no Wifi network. "
+                      "Is it an Admin of the home in Google Home?")
+    pick = 0
+    if len(found) > 1:
+        for i, n in enumerate(found, 1):
+            print(f"  {i}. {', '.join(n['points'])}")
+        pick = int(input("Which network? ")) - 1
+        if not 0 <= pick < len(found):
+            raise Failure("No such network.")
+    cfg["group_id"] = found[pick]["id"]
+    save(cfg)
+    print(f"Saved. Network with {len(found[pick]['points'])} points: "
+          f"{', '.join(found[pick]['points'])}")
+
+
+def cmd_check(_):
+    cfg = load()
+    for n in networks(access_token(cfg)):
+        if n["id"] == cfg["group_id"]:
+            print(f"Sign-in works. Points: {', '.join(n['points'])}")
+            break
+    else:
+        raise Failure("Sign-in works, but the saved network is gone. Run setup again.")
+    up = router_uptime()
+    print("Router uptime: " + (f"{up / 3600:.1f} hours" if up is not None else "not readable"))
+
+
+def mesh_results(group_id, token):
+    """Latest stored mesh test per point: {point id: (timestamp, Mbps)}"""
+    latest = {}
+    res = api("GET", f"/groups/{group_id}/meshSpeedTestResults?maxResultCount=50", token)
+    for r in res.get("speedTestResults", []):
+        new = (r["timestamp"], int(r.get("receiveSpeedBps", 0)) / 1e6)
+        latest[r["clientApId"]] = max(new, latest.get(r["clientApId"], new))
+    return latest
+
+
+def mesh_test(group_id, ap_id, root_id, token):
+    """Test one point and return Mbps."""
+    before = mesh_results(group_id, token).get(ap_id)
+    api("POST", f"/accesspoints/{ap_id}/meshSpeedTest", token, {"serverApId": root_id})
+    # Only accept a new result, never the stored one from an earlier test.
+    end = time.monotonic() + 45
+    while (after := mesh_results(group_id, token).get(ap_id)) == before:
+        if time.monotonic() > end:
+            raise Failure("no result within 45 seconds")
+        time.sleep(2)
+    if after[1] <= 0:  # Google stores a negative speed when the point gives up
+        raise Failure("the point aborted the test")
+    return after[1]
+
+
+def cmd_test(_):
+    cfg = load()
+    token = access_token(cfg)
+    group = next((g for g in api("GET", "/groups?prettyPrint=false", token).get("groups", [])
+                  if g["id"] == cfg["group_id"]), None)
+    if group is None:
+        raise Failure("The saved network is gone. Run setup again.")
+    aps = group["accessPoints"]
+    root = next((a for a in aps if a.get("accessPointProperties", {}).get("isGroupRoot")), None)
+    if root is None:
+        raise Failure("Could not tell which point is the main router.")
+    print(f"Speed from the main router ({point_name(root)}) to each point:")
+    failed = 0
+    # One at a time: simultaneous tests would compete for the same airtime.
+    for ap in aps:
+        if ap is root:
+            continue
+        print(f"  {point_name(ap):<20}", end="", flush=True)
+        try:
+            # No retry: after many tests in a row, points abort every new one.
+            mbps = mesh_test(group["id"], ap["id"], root["id"], token)
+            print(f"{mbps:6.0f} Mbps", flush=True)
+        except (Failure, requests.RequestException) as e:
+            failed += 1
+            print(f"FAILED: {e}", flush=True)
+    if failed:
+        raise Failure(f"{failed} of {len(aps) - 1} points could not be tested.")
+
+
+def stations(group_id, token):
+    res = api("GET", f"/groups/{group_id}/stations?prettyPrint=false", token)
+    return {s["id"]: s for s in res.get("stations", [])}
+
+
+def mac_addresses(ips):
+    """{IP: MAC} for devices on the local network; Google hides MACs."""
+    # A ping makes this Mac look up the MAC, even if the device ignores the ping.
+    pings = [subprocess.Popen(["/sbin/ping", "-c", "2", "-t", "2", ip],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             for ip in ips]
+    for ping in pings:
+        ping.wait()
+    out = subprocess.run(["/usr/sbin/arp", "-an"], capture_output=True, text=True).stdout
+    macs = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) > 3 and ":" in parts[3]:
+            macs[parts[1].strip("()")] = ":".join(b.zfill(2) for b in parts[3].split(":"))
+    return macs
+
+
+def parse_vendors(text):
+    """{prefix as hex digits: vendor}; most are 6 digits long, some 7 or 9."""
+    out = {}
+    for line in text.splitlines():
+        parts = [p.strip() for p in line.split("\t")]
+        if line.startswith("#") or len(parts) < 2:
+            continue
+        prefix, _, bits = parts[0].partition("/")
+        out[prefix.replace(":", "").lower()[:int(bits or 24) // 4]] = parts[-1]
+    return out
+
+
+def load_vendors():
+    """The public vendor list, downloaded once. Lookups stay on this Mac."""
+    try:
+        return parse_vendors(VENDOR_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    try:
+        r = requests.get(VENDOR_URL, timeout=30)
+        r.raise_for_status()
+        text = r.content.decode("utf-8")
+        vendors = parse_vendors(text)
+        if len(vendors) < 10000:
+            raise ValueError("unexpected content")
+        VENDOR_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = VENDOR_FILE.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(VENDOR_FILE)
+        return vendors
+    except (requests.RequestException, OSError, ValueError) as e:
+        print(f"Could not get the vendor list, so vendors are not shown: {e}", file=sys.stderr)
+        return {}
+
+
+def vendor(mac, vendors):
+    if not mac:
+        return ""
+    # This bit marks an address made up by the device, as Apple devices do.
+    if int(mac[:2], 16) & 2:
+        return "(private address)"
+    digits = mac.replace(":", "")
+    return next((vendors[digits[:n]] for n in (9, 7, 6) if digits[:n] in vendors), "")
+
+
+def station_name(s):
+    name = s.get("friendlyName", "")
+    if name in ("", "Unnamed device"):
+        name = s.get("dhcpHostname", "").strip("*") or f"unnamed ({s['id'][-6:]})"
+    return name
+
+
+def station_link(s):
+    if s.get("connectionType") == "WIRED":
+        return "wired"
+    return {"BAND_2400_MHZ": "2.4 GHz", "BAND_5000_MHZ": "5 GHz",
+            "BAND_6000_MHZ": "6 GHz"}.get(s.get("wirelessBand"), "?")
+
+
+def duration(seconds):
+    seconds = max(0, int(seconds))
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "min")):
+        if seconds >= size:
+            return f"{seconds / size:.1f} {unit}"
+    return f"{seconds} s"
+
+
+def last_activity(s):
+    """How long ago Google last saw the device online, or None if it has no record."""
+    if s.get("connected"):
+        return "online now"
+    try:
+        seen = datetime.strptime(s.get("lastSeen", "")[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+    if seen.year < 2000:  # Google sends 1970 when it has no record
+        return None
+    age = datetime.now(timezone.utc) - seen.replace(tzinfo=timezone.utc)
+    return f"last active {duration(age.total_seconds())} ago"
+
+
+class ListHistory:
+    """When entries entered and left Google's list while the monitor was running."""
+
+    def __init__(self, found):
+        self.start = time.monotonic()
+        self.listed = dict.fromkeys(found)  # id: time it appeared, None = from the start
+        self.gone = {}  # id: time it disappeared
+        self.returns = {}  # id: number of times it came back
+        self.online = {}  # id: clock time it was last seen online
+        self.note_online(found)
+
+    def note_online(self, found):
+        self.online.update((i, time.time()) for i, s in found.items() if s.get("connected"))
+
+    def activity(self, s):
+        """Last activity according to Google, or else to this monitor."""
+        known = last_activity(s)
+        if known:
+            return known
+        if s["id"] in self.online:
+            return f"last active {duration(time.time() - self.online[s['id']])} ago"
+        return f"never online in {duration(time.monotonic() - self.start)} of monitoring"
+
+    def update(self, old, new):
+        """Record the difference and return messages about offline entries."""
+        now, out = time.monotonic(), []
+        self.note_online(new)
+        for i in new.keys() - old.keys():
+            self.listed[i] = now
+            if i in self.gone:
+                self.returns[i] = self.returns.get(i, 0) + 1
+                note = f"back after {duration(now - self.gone[i])}, return #{self.returns[i]}"
+            else:
+                note = "first time since monitoring began"
+            if not new[i].get("connected"):  # otherwise it is reported as JOINED
+                out.append(f"APPEARED     {station_name(new[i])}  "
+                           f"{self.activity(new[i])}  ({note})")
+        for i in old.keys() - new.keys():
+            self.gone[i] = now
+            since = self.listed[i]
+            note = (f"listed for {duration(now - since)}" if since is not None
+                    else f"listed for at least {duration(now - self.start)}")
+            if not old[i].get("connected"):  # otherwise it is reported as LEFT
+                out.append(f"DISAPPEARED  {station_name(old[i])}  "
+                           f"{self.activity(old[i])}  ({note})")
+        return sorted(out)
+
+
+def print_stations(found, points, vendors):
+    online = [s for s in found.values() if s.get("connected")]
+    macs = mac_addresses([s["ipAddress"] for s in online if s.get("ipAddress")])
+    row = "{:<28} {:<15} {:<8} {:<16} {:<17} {}"
+    print(row.format("DEVICE", "IP", "LINK", "POINT", "MAC", "VENDOR"))
+    for s in sorted(online, key=lambda s: (points.get(s.get("apId"), "?"),
+                                           station_name(s).lower())):
+        mac = macs.get(s.get("ipAddress"), "")
+        print(row.format(station_name(s)[:28], s.get("ipAddress", "?"), station_link(s),
+                         points.get(s.get("apId"), "?")[:16], mac,
+                         vendor(mac, vendors)).rstrip())
+    print(f"{len(online)} online, {len(found) - len(online)} offline entries remembered by Google",
+          flush=True)
+
+
+def station_changes(old, new, before, history, points, vendors):
+    """Messages for devices that joined, left or moved between two online lists.
+
+    before is the full previous list, for when a joining device was last active.
+    """
+    out = []
+    joined = new.keys() - old.keys()
+    macs = mac_addresses([new[i]["ipAddress"] for i in joined if new[i].get("ipAddress")]
+                         ) if joined else {}
+    for i in joined:
+        s = new[i]
+        mac = macs.get(s.get("ipAddress"), "")
+        maker = vendor(mac, vendors)
+        earlier = history.activity(before[i]) if i in before else "was not in Google's list"
+        out.append(f"JOINED       {station_name(s)}  {s.get('ipAddress', '?')}  "
+                   f"{station_link(s)}  {points.get(s.get('apId'), '?')}  "
+                   + (f"{mac}  " if mac else "") + (f"{maker}  " if maker else "")
+                   + f"({earlier})")
+    for i in old.keys() - new.keys():
+        out.append(f"LEFT         {station_name(old[i])}")
+    for i in old.keys() & new.keys():
+        a, b = (points.get(s.get("apId"), "?") for s in (old[i], new[i]))
+        if a != b:
+            out.append(f"MOVED        {station_name(new[i])}  {a} -> {b}")
+    return sorted(out)
+
+
+def cmd_monitor(args):
+    cfg = load()
+    token = access_token(cfg)
+    group = next((g for g in api("GET", "/groups?prettyPrint=false", token).get("groups", [])
+                  if g["id"] == cfg["group_id"]), None)
+    if group is None:
+        raise Failure("The saved network is gone. Run setup again.")
+    points = {ap["id"]: point_name(ap) for ap in group["accessPoints"]}
+    found = stations(cfg["group_id"], token)
+    vendors = load_vendors()
+    print_stations(found, points, vendors)
+    if args.once:
+        return
+    print(f"\nWatching every {args.interval} s; summary every 10 min. Ctrl-C to stop.", flush=True)
+
+    online = {i: s for i, s in found.items() if s.get("connected")}
+    history = ListHistory(found)
+    returned, since, failing = 0, time.monotonic(), False
+    try:
+        while True:
+            time.sleep(args.interval)
+            try:
+                if token is None:
+                    token = access_token(cfg)
+                new = stations(cfg["group_id"], token)
+            except (Failure, requests.RequestException) as e:
+                if not failing:
+                    log(f"Can't read the device list, will keep trying: {e}")
+                failing, token = True, None  # sign-ins expire after about an hour
+                continue
+            if failing:
+                log("Device list readable again.")
+                failing = False
+            now = {}
+            for i, s in new.items():
+                if not s.get("connected"):
+                    continue
+                # Mid-move, Google briefly lists a device at the main router with
+                # no band. Keep its old place until the new one is known.
+                now[i] = online[i] if i in online and station_link(s) == "?" else s
+            messages = station_changes(online, now, found, history, points, vendors)
+            entries = history.update(found, new)  # always, to keep the history right
+            for msg in messages + (entries if args.all else []):
+                log(msg)
+            # Offline entries that pop up in the list without any device joining
+            returned += sum(not new[i].get("connected") for i in new.keys() - found.keys())
+            found, online = new, now
+            minutes = (time.monotonic() - since) / 60
+            if minutes >= 10:
+                up = router_uptime()
+                log(f"SUMMARY {len(online)} online, {len(found)} listed, "
+                    f"{returned / minutes:.1f} offline entries reappearing/min, router up "
+                    + (f"{up / 3600:.1f} h" if up is not None else "unknown"))
+                returned, since = 0, time.monotonic()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+
+
+def positive(text):
+    n = int(text)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
+def in_window(now, hour):
+    return 0 <= (now.hour * 60 + now.minute - hour * 60) % 1440 < WINDOW_MINUTES
+
+
+def cmd_reboot(args):
+    if args.scheduled_hour is not None and not in_window(datetime.now(), args.scheduled_hour):
+        log("Skipped: the Mac was asleep at the scheduled time.")
+        return
+    cfg = load()
+    if not wait_for(online, 120):  # WiFi needs a moment after the Mac wakes
+        raise Failure("No internet connection, so the restart could not be requested.")
+    token = access_token(cfg)
+    before = router_uptime()
+    log("Requesting restart. Router uptime before: "
+        + (f"{before / 3600:.1f} h" if before is not None else "unknown"))
+    # Sent exactly once: retrying after a timeout could restart the network twice.
+    sent = time.monotonic()
+    res = api("POST", f"/groups/{cfg['group_id']}/reboot?prettyPrint=false", token)
+    log(f"Google accepted it: {res.get('operation', {}).get('operationState', res)}")
+    if before is not None:
+        def restarted():
+            up = router_uptime()
+            return up is not None and up < time.monotonic() - sent + 5 and up < before
+    else:
+        # macOS can block background jobs from reaching local devices. Then the
+        # connection dropping is the sign that the restart happened.
+        def restarted():
+            return not online()
+
+    if not wait_for(restarted, 480, every=5 if before is not None else 2):
+        raise Failure("No sign of a restart within 8 minutes.")
+    if not wait_for(online, 180):
+        raise Failure("The network went down, but the internet is not back.")
+    log(f"Confirmed: restarted and online after {time.monotonic() - sent:.0f} s.")
+
+
+def launchctl(*args):
+    return subprocess.run(["launchctl", *args], capture_output=True, text=True)
+
+
+def cmd_install(args):
+    load()
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    PLIST.write_bytes(plistlib.dumps({
+        "Label": LABEL,
+        # caffeinate keeps the Mac awake until the job is finished
+        "ProgramArguments": ["/usr/bin/caffeinate", "-i", str(HERE / "wifi-reboot"),
+                             "reboot", "--scheduled-hour", str(args.hour)],
+        "StartCalendarInterval": {"Hour": args.hour, "Minute": 0},
+        "StandardOutPath": str(LOG),
+        "StandardErrorPath": str(LOG),
+    }))
+    domain = f"gui/{os.getuid()}"
+    launchctl("bootout", f"{domain}/{LABEL}")
+    res = launchctl("bootstrap", domain, str(PLIST))
+    if res.returncode:
+        raise Failure(f"launchctl: {res.stderr.strip()}")
+    print(f"Installed: every night at {args.hour:02d}:00. Log: {LOG}")
+
+
+def cmd_uninstall(_):
+    launchctl("bootout", f"gui/{os.getuid()}/{LABEL}")
+    PLIST.unlink(missing_ok=True)
+    print("Nightly job removed.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("setup", "check", "test", "monitor", "reboot", "install", "uninstall"):
+        sub.add_parser(name)
+    sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
+    sub.choices["install"].add_argument("--hour", type=int, default=3, choices=range(24))
+    sub.choices["monitor"].add_argument("--once", action="store_true",
+                                        help="list the devices and exit")
+    sub.choices["monitor"].add_argument("--all", action="store_true",
+                                        help="also log offline entries appearing in and "
+                                             "disappearing from Google's list")
+    sub.choices["monitor"].add_argument("--interval", type=positive, default=10,
+                                        help="seconds between checks (default 10)")
+    args = p.parse_args()
+    try:
+        globals()[f"cmd_{args.cmd}"](args)
+    except (Failure, requests.RequestException) as e:
+        log(f"FAILED: {e}")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

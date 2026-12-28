@@ -1,0 +1,37 @@
+#!/bin/bash
+dir="$(cd "$(dirname "$0")" && pwd)"
+venv="$dir/.venv"
+
+fail() {
+    echo "wifi-reboot: $*" >&2
+    exit 1
+}
+
+create_venv() {
+    local py python=""
+    # The nightly job has a minimal PATH, so also look where Homebrew and
+    # python.org install Python.
+    for py in python3 /opt/homebrew/bin/python3 /usr/local/bin/python3; do
+        if "$py" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+            python="$py"
+            break
+        fi
+    done
+    [ -n "$python" ] || fail "can't create .venv: Python 3.10 or later not found."
+
+    echo "Creating $venv (first run only)..." >&2
+    # Don't leave a half-built .venv behind, or the next run would try to use it.
+    trap 'rm -rf "$venv"' EXIT
+    trap 'exit 130' INT TERM
+    "$python" -m venv "$venv" >&2 || fail "could not create .venv (see above)."
+    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+        -r "$dir/requirements.txt" >&2 ||
+        fail "could not install the required packages (see above)."
+    trap - EXIT INT TERM
+}
+
+if [ ! -e "$venv" ] && [ ! -L "$venv" ]; then
+    create_venv
+fi
+[ -x "$venv/bin/python" ] || fail "$venv is broken. Delete it and run this again."
+exec "$venv/bin/python" "$dir/wifi_reboot.py" "$@"
