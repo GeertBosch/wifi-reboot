@@ -22,13 +22,36 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | --- | --- |
 | `./wifi-reboot setup` | Sign in and choose the network |
 | `./wifi-reboot check` | Test the sign-in, list the points and show router uptime; restarts nothing |
-| `./wifi-reboot test` | Measure the speed from the main router to each point (about a minute) |
+| `./wifi-reboot test` | Ping each point and show latency, packet loss, uptime and hardware (about 10 seconds) |
+| `./wifi-reboot speed` | Measure the speed of the internet connection and of the mesh (about 2 minutes); `--internet` or `--mesh` tests only that part |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
 | `./wifi-reboot uninstall` | Remove the nightly job |
 
 `reboot` waits until the network has restarted and is back online. Commands exit with status 1 on failure.
+
+## Testing the points
+
+`test` pings every point from this Mac, so the Mac must be on the same network. The times include the Mac's own Wi-Fi connection; use a wired Mac to see the mesh alone. Compare the points with each other: a point with packet loss or a much higher median than the rest probably has a poor connection. `P90` is the time that 90% of the replies beat.
+
+Uptime and hardware come from each point's own status page, `http://<ip>/api/v1/status`. `HARDWARE` is Google's codename for the device: `GALE` is the original Google Wifi, `MISTRAL` the Nest Wifi router. Both columns show `?` if the page can't be read; if the point does answer pings, the reason is printed below the table. The command fails if any point answers no pings at all.
+
+Notes below the table warn about things that can make the times look worse than they are:
+
+- **Wi-Fi scans by this Mac**: while it looks for networks, pings wait for 100 ms or more, which raises `P90` and `MAX` for every point. System Settings does this every 14 seconds while its Wi-Fi pane is open.
+- **High traffic**: more than 20 Mbps over the internet connection, as reported by Google with a delay of a few seconds, or to and from this Mac. Traffic between other devices in the home is not detected.
+
+## Measuring speed
+
+`speed` runs Google's own tests, one at a time: first between the main router and the internet, then between the main router and each point. The router and points do the measuring, so this Mac's connection doesn't affect the results, and the Mac can be anywhere with internet access.
+
+- `--internet` tests only the internet connection. It briefly uses the full connection, which can transfer a gigabyte or more on a fast line; keep that in mind if you have a data cap.
+- `--mesh` tests only the points, about 15 seconds each.
+
+Other traffic lowers the results, so run it more than once before drawing conclusions. If one test fails, the others still run, and the command exits with status 1.
+
+Before each mesh test, `speed` puts the main router in speed test mode (`localSpeedTest` in Google's API). Without that step, points abort the test.
 
 ## Monitoring devices
 
@@ -70,8 +93,9 @@ The job points at this folder, so run `install` again if you move it.
 - **"Google rejected the saved sign-in"**: run `setup` again.
 - **"This account sees no Wifi network"**: check that the account is an Admin of the home in Google Home.
 - **Router uptime "not readable"**: the script expects the main router at `192.168.86.1`, the Google Wifi default. Restarts still work without it; the script then watches for the internet connection to drop instead.
-- **`test` reports aborted tests**: points refuse new tests after many in a row. Wait a while and try again.
+- **`test` reports no ping replies**: check that the point has power and that the Mac is on the main network, not the guest network or a VPN.
+- **`speed` reports an aborted test**: for a point, check that it is online with `test`, then try again.
 
 ## Credits
 
-API details come from [nest-rebooter](https://github.com/joep1000/nest-rebooter) and [googlewifi-api](https://github.com/djtimca/googlewifi-api), both MIT licensed.
+API details come from [nest-rebooter](https://github.com/joep1000/nest-rebooter) and [googlewifi-api](https://github.com/djtimca/googlewifi-api), both MIT licensed. The steps for the mesh speed test come from the [endpoint notes](https://github.com/spkon/ha_google_wifi/blob/HEAD/docs/API_ENDPOINTS.md) of ha_google_wifi.

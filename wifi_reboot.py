@@ -3,7 +3,11 @@
 
   setup      one-time Google sign-in, saves a token
   check      sign in and list the network; does not restart anything
-  test       mesh test: speed between the main router and each point (~1 min)
+  test       ping each point from this Mac; show latency, loss, uptime and
+             hardware (~10 s)
+  speed      measure the speed of the internet connection and between the main
+             router and each point, with Google's own tests (~2 min);
+             --internet or --mesh to run only that part
   monitor    list the devices online, then log joins, leaves and moves until
              Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
@@ -12,17 +16,23 @@
   uninstall  remove the nightly job
 
 API details from github.com/joep1000/nest-rebooter and
-github.com/djtimca/googlewifi-api (both MIT).
+github.com/djtimca/googlewifi-api (both MIT), and from the endpoint notes in
+github.com/spkon/ha_google_wifi.
 """
 import argparse
 import getpass
 import json
 import os
 import plistlib
+import random
+import re
 import secrets
+import statistics
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,7 +47,10 @@ PLIST = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
 API = "https://googlehomefoyer-pa.googleapis.com/v2"
 VENDOR_URL = "https://www.wireshark.org/download/automated/data/manuf"
 VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
-ROUTER_STATUS = "http://192.168.86.1/api/v1/status"
+ROUTER_IP = "192.168.86.1"
+PING_ROUNDS = 10
+PINGS_PER_ROUND = 5
+BUSY_MBPS = 20  # test notes traffic above this
 # macOS runs a missed job when the Mac next wakes. Never let that turn into a
 # mid-morning restart: scheduled runs only act this long after the set hour.
 WINDOW_MINUTES = 90
@@ -106,15 +119,32 @@ def networks(token):
     return out
 
 
-def router_uptime():
-    """Seconds since the main router booted, or None if it can't be read."""
+def saved_group(cfg, token):
+    """Google's record of the network chosen in setup."""
+    for g in api("GET", "/groups?prettyPrint=false", token).get("groups", []):
+        if g["id"] == cfg["group_id"]:
+            return g
+    raise Failure("The saved network is gone. Run setup again.")
+
+
+def is_main_router(ap):
+    return bool(ap.get("accessPointProperties", {}).get("isGroupRoot"))
+
+
+def point_status(ip):
+    """The "system" part of a point's local status page, or {} if unreadable."""
     # curl, because macOS blocks Python from local devices in background jobs.
-    res = subprocess.run(["/usr/bin/curl", "-s", "-m", "4", ROUTER_STATUS],
+    res = subprocess.run(["/usr/bin/curl", "-s", "-m", "4", f"http://{ip}/api/v1/status"],
                          capture_output=True, text=True)
     try:
-        return json.loads(res.stdout)["system"]["uptime"]
+        return json.loads(res.stdout)["system"]
     except (ValueError, KeyError, TypeError):
-        return None
+        return {}
+
+
+def router_uptime():
+    """Seconds since the main router booted, or None if it can't be read."""
+    return point_status(ROUTER_IP).get("uptime")
 
 
 def online():
@@ -181,58 +211,296 @@ def cmd_check(_):
     print("Router uptime: " + (f"{up / 3600:.1f} hours" if up is not None else "not readable"))
 
 
-def mesh_results(group_id, token):
-    """Latest stored mesh test per point: {point id: (timestamp, Mbps)}"""
-    latest = {}
-    res = api("GET", f"/groups/{group_id}/meshSpeedTestResults?maxResultCount=50", token)
-    for r in res.get("speedTestResults", []):
-        new = (r["timestamp"], int(r.get("receiveSpeedBps", 0)) / 1e6)
-        latest[r["clientApId"]] = max(new, latest.get(r["clientApId"], new))
-    return latest
+def ping_times(ip):
+    """Round-trip times in ms of the pings that were answered."""
+    out = subprocess.run(["/sbin/ping", "-c", str(PINGS_PER_ROUND), "-i", "0.01", "-t", "1", ip],
+                         capture_output=True, text=True).stdout
+    # Keyed by sequence number, so a duplicate reply doesn't count twice.
+    return list(dict(re.findall(r"icmp_seq=(\d+) .*?time=([\d.]+)", out)).values())
 
 
-def mesh_test(group_id, ap_id, root_id, token):
-    """Test one point and return Mbps."""
-    before = mesh_results(group_id, token).get(ap_id)
-    api("POST", f"/accesspoints/{ap_id}/meshSpeedTest", token, {"serverApId": root_id})
-    # Only accept a new result, never the stored one from an earlier test.
-    end = time.monotonic() + 45
-    while (after := mesh_results(group_id, token).get(ap_id)) == before:
-        if time.monotonic() > end:
-            raise Failure("no result within 45 seconds")
-        time.sleep(2)
-    if after[1] <= 0:  # Google stores a negative speed when the point gives up
-        raise Failure("the point aborted the test")
-    return after[1]
+def read_status(ip, statuses, errors):
+    """Keep trying to read a point's status page; busy points can stall."""
+    end = time.monotonic() + 30
+    while time.monotonic() < end:
+        res = subprocess.run(["/usr/bin/curl", "-sS", "-m", "3", f"http://{ip}/api/v1/status"],
+                             capture_output=True, text=True)
+        try:
+            statuses[ip] = json.loads(res.stdout)["system"]
+            return
+        except (ValueError, KeyError, TypeError):
+            errors[ip] = res.stderr.strip() or "unexpected response"
+        time.sleep(0.5)
+
+
+def interface_to(ip):
+    """The network interface this Mac uses to reach an address, such as en0."""
+    out = subprocess.run(["/sbin/route", "-n", "get", ip], capture_output=True, text=True).stdout
+    found = re.search(r"interface: (\S+)", out)
+    return found[1] if found else None
+
+
+def interface_bytes(interface):
+    """Bytes this Mac has received and sent on an interface."""
+    out = subprocess.run(["/usr/sbin/netstat", "-ibn", "-I", interface],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) > 9 and parts[2].startswith("<Link"):
+            # Count from the end: the address column can be empty.
+            return int(parts[-5]), int(parts[-2])
+    return 0, 0
+
+
+def wifi_scans(interface, start, end):
+    """Did this Mac scan for Wi-Fi networks in this period, and who asked for it?"""
+    since = datetime.fromtimestamp(start - 10)  # the request can precede the test
+    try:
+        out = subprocess.run(
+            ["/usr/bin/log", "show", "--start", f"{since:%Y-%m-%d %H:%M:%S}", "--style", "ndjson",
+             "--predicate", 'process == "airportd" AND (eventMessage CONTAINS "BEGIN REQ [SCAN]"'
+                            ' OR eventMessage CONTAINS "Apple80211Scan:")'],
+            capture_output=True, text=True, timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        return False, set()
+    scanned, apps = False, set()
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+            message = event["eventMessage"]
+            when = datetime.strptime(event["timestamp"], "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+        except (ValueError, KeyError):
+            continue
+        if when - 5 > end:
+            break
+        if scan := re.search(r"ifname\['(\w+)'\], total time \[([\d.]+)\]", message):
+            took = float(scan[2])  # logged when done; near zero if nothing was scanned
+            if scan[1] == interface and took > 0.1 and when > start and when - took < end:
+                scanned = True
+        elif when < end and (app := re.search(r"proc=(.+?) bundleID=", message)):
+            settings = "com.apple.wifi-settings-extension" in message
+            apps.add("System Settings" if settings else app[1])
+    return scanned, apps
+
+
+def watch_traffic(group_id, token, samples, done):
+    """Collect Google's traffic figures, which it updates about every 5 seconds."""
+    while not done.is_set():
+        try:
+            samples.append(api("GET", f"/groups/{group_id}/realtimeMetrics?prettyPrint=false",
+                               token))
+        except (Failure, requests.RequestException, ValueError):
+            pass  # only used for a note
+        done.wait(2)
+
+
+def mbps(traffic):
+    """(down, up) in Mbps from a Google traffic record."""
+    return tuple(int(traffic.get(k, 0)) / 1e6 for k in ("receiveSpeedBps", "transmitSpeedBps"))
+
+
+def traffic_notes(samples):
+    """Describe the busiest moment; empty if the network was never busy."""
+    busiest = max(samples, key=lambda s: sum(mbps(s.get("groupTraffic", {}))), default={})
+    down, up = mbps(busiest.get("groupTraffic", {}))
+    if down + up < BUSY_MBPS:
+        return []
+    # Google's figures lag, so this can be from a few seconds before the test.
+    notes = [f"internet traffic reached {down:.0f} Mbps down, {up:.0f} Mbps up "
+             "during or just before the test."]
+    top = max(busiest.get("stationMetrics", []), key=lambda m: sum(mbps(m.get("traffic", {}))),
+              default=None)
+    if top and (speed := sum(mbps(top.get("traffic", {})))) >= 1:
+        notes.append(f"the busiest device was {station_name(top.get('station', {}))}, "
+                     f"at {speed:.0f} Mbps.")
+    return notes
 
 
 def cmd_test(_):
     cfg = load()
     token = access_token(cfg)
-    group = next((g for g in api("GET", "/groups?prettyPrint=false", token).get("groups", [])
-                  if g["id"] == cfg["group_id"]), None)
-    if group is None:
-        raise Failure("The saved network is gone. Run setup again.")
-    aps = group["accessPoints"]
-    root = next((a for a in aps if a.get("accessPointProperties", {}).get("isGroupRoot")), None)
-    if root is None:
-        raise Failure("Could not tell which point is the main router.")
-    print(f"Speed from the main router ({point_name(root)}) to each point:")
-    failed = 0
-    # One at a time: simultaneous tests would compete for the same airtime.
-    for ap in aps:
-        if ap is root:
-            continue
-        print(f"  {point_name(ap):<20}", end="", flush=True)
+    group = saved_group(cfg, token)
+    # Main router first.
+    aps = sorted(group.get("accessPoints", []), key=lambda a: not is_main_router(a))
+    if not aps:
+        raise Failure("Google lists no points for this network.")
+    ips = [ap.get("accessPointProperties", {}).get("ipAddress") for ap in aps]
+
+    sent = PING_ROUNDS * PINGS_PER_ROUND
+    print(f"Pinging {len(aps)} points from this Mac, {sent} times each", end="", flush=True)
+    # Read the status pages meanwhile, each in its own thread, so one that stalls
+    # affects no other. Daemon threads, so nothing waits for a dead point.
+    statuses, errors = {}, {}
+    readers = {ip: threading.Thread(target=read_status, args=(ip, statuses, errors), daemon=True)
+               for ip in ips if ip}
+    for reader in readers.values():
+        reader.start()
+
+    interface = interface_to(next((ip for ip in ips if ip), ROUTER_IP))
+    samples, done = [], threading.Event()
+    threading.Thread(target=watch_traffic, args=(cfg["group_id"], token, samples, done),
+                     daemon=True).start()
+    before = interface_bytes(interface) if interface else (0, 0)
+    start = time.time()
+
+    times = [[] for _ in aps]
+    # Many short rounds in random order, so other traffic affects all points alike.
+    # One point at a time: pinging them all at once adds 3-5 ms to the medians.
+    # Only points that have yet to reply are pinged in the background after the
+    # first round, because waiting for those takes a second each time.
+    with ThreadPoolExecutor(PING_ROUNDS * len(aps)) as pool:
+        for n in range(PING_ROUNDS):
+            for ip, ms in random.sample(list(zip(ips, times)), len(ips)):
+                if ip:
+                    job = pool.submit(lambda ip, ms: ms.extend(map(float, ping_times(ip))), ip, ms)
+                    if n == 0 or ms:
+                        job.result()
+            print(".", end="", flush=True)
+    stop = time.time()
+    after = interface_bytes(interface) if interface else (0, 0)
+    end = time.monotonic() + 6
+    for ip, ms in zip(ips, times):
+        if ms:
+            readers[ip].join(max(0, end - time.monotonic()))
+    done.set()
+    print(".", flush=True)
+
+    row = "{:<20} {:<15} {:<9} {:>8} {:>6} {:>9} {:>9} {:>9}"
+    print(row.format("POINT", "IP", "HARDWARE", "UPTIME", "LOSS", "MEDIAN", "P90", "MAX"))
+    for ap, ip, ms in zip(aps, ips, times):
+        status = statuses.get(ip, {})
+        up = status.get("uptime")
+        # Board codename, such as GALE (Google Wifi) or MISTRAL (Nest Wifi router).
+        hardware = (status.get("hardwareId") or "?").split()[0]
+        if ms:
+            p90 = statistics.quantiles(ms, n=10, method="inclusive")[-1] if len(ms) > 1 else ms[0]
+            delays = [f"{v:.1f} ms" for v in (statistics.median(ms), p90, max(ms))]
+        else:
+            delays = ["-"] * 3
+        print(row.format(point_name(ap)[:20], ip or "?", hardware,
+                         f"{up / 3600:.1f} h" if up is not None else "?",
+                         f"{100 * (sent - len(ms)) / sent:.0f}%" if ip else "-", *delays))
+    for ap, ip, ms in zip(aps, ips, times):
+        if ms and ip not in statuses:
+            print(f"No status page from {point_name(ap)}: {errors.get(ip, 'no answer yet')}")
+    notes = traffic_notes(samples)
+    down, up = ((a - b) * 8 / 1e6 / (stop - start) for a, b in zip(after, before))
+    if down + up >= BUSY_MBPS:
+        notes.append(f"this Mac itself averaged {down:.0f} Mbps down, {up:.0f} Mbps up.")
+    if notes:
+        notes.append("times may be higher than usual because of this traffic.")
+    scanned, apps = wifi_scans(interface, start, stop)
+    if scanned:
+        notes.append("this Mac scanned for Wi-Fi networks during the test, "
+                     "P90 and MAX may be affected.")
+        if "System Settings" in apps:
+            notes.append("the scan was caused by the System Settings Wi-Fi pane "
+                         "-- close it and try again.")
+        elif apps:
+            notes.append(f"the scan was caused by {', '.join(sorted(apps))}.")
+    for note in notes:
+        print(f"Note: {note}")
+    silent = [point_name(ap) for ap, ms in zip(aps, times) if not ms]
+    if silent:
+        raise Failure(f"No ping replies from: {', '.join(silent)}")
+
+
+def run_operation(path, token, what, seconds):
+    """Start an operation and wait until Google reports it done."""
+    # Sent exactly once: a retry could start a second test alongside the first.
+    res = api("POST", path, token)
+    op = res.get("operation") or res
+    end = time.monotonic() + seconds
+    while (state := op.get("operationState")) != "DONE":
+        if state in ("ERROR", "FAILED", "CANCELLED"):
+            raise Failure(f"{what} failed ({state})")
+        if time.monotonic() > end:
+            raise Failure(f"{what} did not finish within {seconds} seconds")
+        time.sleep(1)
+        op = {**op, **api("GET", f"/operations/{op['operationId']}?prettyPrint=false", token)}
+
+
+def new_result(latest, before):
+    """Wait for a stored result other than the one from an earlier test."""
+    end = time.monotonic() + 15
+    while (after := latest()) in (before, None):
+        if time.monotonic() > end:
+            raise Failure("the test finished, but Google stored no new result")
+        time.sleep(1)
+    # Google stores a negative speed when a test is aborted.
+    if min(after[1:]) <= 0:
+        raise Failure(f"the test was aborted (code {min(after[1:])})")
+    return [bps / 1e6 for bps in after[1:]]
+
+
+def internet_speed(group_id, token):
+    """Measure the main router's internet connection: [down, up] in Mbps."""
+    def latest():
+        # Google answers HTTP 500 when asked for more than one result here.
+        res = api("GET", f"/groups/{group_id}/speedTestResults?maxResultCount=1", token)
+        return max(((r["timestamp"], int(r.get("receiveWanSpeedBps", 0)),
+                     int(r.get("transmitWanSpeedBps", 0)))
+                    for r in res.get("speedTestResults", [])), default=None)
+
+    before = latest()
+    run_operation(f"/groups/{group_id}/wanSpeedTest?prettyPrint=false", token, "the test", 120)
+    return new_result(latest, before)
+
+
+def mesh_speed(group_id, ap_id, root_id, token):
+    """Measure the speed between the main router and a point: [Mbps]."""
+    def latest():
+        res = api("GET", f"/groups/{group_id}/meshSpeedTestResults?maxResultCount=50", token)
+        return max(((r["timestamp"], int(r.get("receiveSpeedBps", 0)))
+                    for r in res.get("speedTestResults", []) if r["clientApId"] == ap_id),
+                   default=None)
+
+    before = latest()
+    # Put the main router in speed test mode first, for every test. Without a
+    # server to talk to, the point gives up and Google stores a negative speed.
+    run_operation(f"/accesspoints/{root_id}/localSpeedTest?prettyPrint=false", token,
+                  "preparing the main router", 20)
+    run_operation(f"/accesspoints/{ap_id}/meshSpeedTest?serverApId={root_id}&prettyPrint=false",
+                  token, "the test", 60)
+    return new_result(latest, before)
+
+
+def cmd_speed(args):
+    cfg = load()
+    token = access_token(cfg)
+    group_id = cfg["group_id"]
+    aps = saved_group(cfg, token).get("accessPoints", [])
+    failed = []
+
+    def report(name, measure):
+        print(f"  {name[:20]:<20} ", end="", flush=True)
         try:
-            # No retry: after many tests in a row, points abort every new one.
-            mbps = mesh_test(group["id"], ap["id"], root["id"], token)
-            print(f"{mbps:6.0f} Mbps", flush=True)
+            print(measure(), flush=True)
         except (Failure, requests.RequestException) as e:
-            failed += 1
+            failed.append(name)
             print(f"FAILED: {e}", flush=True)
+
+    # One test at a time: simultaneous tests would compete with each other.
+    if not args.mesh:
+        print("Speed between the main router and the internet:", flush=True)
+        report("Internet", lambda: "{:6.0f} Mbps down, {:.0f} Mbps up".format(
+            *internet_speed(group_id, token)))
+    if not args.internet:
+        roots = [ap for ap in aps if is_main_router(ap)]
+        if len(roots) != 1:
+            raise Failure("Could not tell which point is the main router.")
+        root = roots[0]
+        points = [ap for ap in aps if ap is not root]
+        if points:
+            print(f"Speed between the main router ({point_name(root)}) and each point:",
+                  flush=True)
+        elif args.mesh:
+            raise Failure("This network has only a main router, so there is no mesh to test.")
+        for ap in points:
+            report(point_name(ap), lambda: "{:6.0f} Mbps".format(
+                *mesh_speed(group_id, ap["id"], root["id"], token)))
     if failed:
-        raise Failure(f"{failed} of {len(aps) - 1} points could not be tested.")
+        raise Failure(f"Could not test: {', '.join(failed)}")
 
 
 def stations(group_id, token):
@@ -431,10 +699,7 @@ def station_changes(old, new, before, history, points, vendors):
 def cmd_monitor(args):
     cfg = load()
     token = access_token(cfg)
-    group = next((g for g in api("GET", "/groups?prettyPrint=false", token).get("groups", [])
-                  if g["id"] == cfg["group_id"]), None)
-    if group is None:
-        raise Failure("The saved network is gone. Run setup again.")
+    group = saved_group(cfg, token)
     points = {ap["id"]: point_name(ap) for ap in group["accessPoints"]}
     found = stations(cfg["group_id"], token)
     vendors = load_vendors()
@@ -563,10 +828,15 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("setup", "check", "test", "monitor", "reboot", "install", "uninstall"):
+    for name in ("setup", "check", "test", "speed", "monitor", "reboot", "install", "uninstall"):
         sub.add_parser(name)
     sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
     sub.choices["install"].add_argument("--hour", type=int, default=3, choices=range(24))
+    part = sub.choices["speed"].add_mutually_exclusive_group()
+    part.add_argument("--internet", action="store_true",
+                      help="only test the internet connection")
+    part.add_argument("--mesh", action="store_true",
+                      help="only test between the main router and each point")
     sub.choices["monitor"].add_argument("--once", action="store_true",
                                         help="list the devices and exit")
     sub.choices["monitor"].add_argument("--all", action="store_true",
