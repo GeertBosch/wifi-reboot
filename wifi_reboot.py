@@ -4,7 +4,7 @@
   setup      one-time Google sign-in, saves a token
   check      sign in and list the network; does not restart anything
   test       ping each point from this Mac; show latency, loss, uptime and
-             hardware (~30 s)
+             hardware (~10 s)
   monitor    list the devices online, then log joins, leaves and moves until
              Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
@@ -20,6 +20,7 @@ import getpass
 import json
 import os
 import plistlib
+import random
 import re
 import secrets
 import statistics
@@ -42,8 +43,8 @@ API = "https://googlehomefoyer-pa.googleapis.com/v2"
 VENDOR_URL = "https://www.wireshark.org/download/automated/data/manuf"
 VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
 ROUTER_IP = "192.168.86.1"
-PING_ROUNDS = 5
-PINGS_PER_ROUND = 10
+PING_ROUNDS = 10
+PINGS_PER_ROUND = 5
 # macOS runs a missed job when the Mac next wakes. Never let that turn into a
 # mid-morning restart: scheduled runs only act this long after the set hour.
 WINDOW_MINUTES = 90
@@ -194,7 +195,7 @@ def cmd_check(_):
 
 def ping_times(ip):
     """Round-trip times in ms of the pings that were answered."""
-    out = subprocess.run(["/sbin/ping", "-c", str(PINGS_PER_ROUND), "-i", "0.1", "-t", "3", ip],
+    out = subprocess.run(["/sbin/ping", "-c", str(PINGS_PER_ROUND), "-i", "0.02", "-t", "1", ip],
                          capture_output=True, text=True).stdout
     # Keyed by sequence number, so a duplicate reply doesn't count twice.
     return list(dict(re.findall(r"icmp_seq=(\d+) .*?time=([\d.]+)", out)).values())
@@ -221,18 +222,19 @@ def cmd_test(_):
     if not aps:
         raise Failure("Google lists no points for this network.")
     ips = [ap.get("accessPointProperties", {}).get("ipAddress") for ap in aps]
-    with ThreadPoolExecutor(len(aps)) as pool:
-        statuses = list(pool.map(lambda ip: read_status(ip) if ip else {}, ips))
 
     sent = PING_ROUNDS * PINGS_PER_ROUND
     print(f"Pinging {len(aps)} points from this Mac, {sent} times each...", flush=True)
     times = [[] for _ in aps]
-    # Take turns, so a moment of bad Wi-Fi at this Mac affects all points alike,
-    # and one at a time, so the pings don't compete for airtime.
+    # Many short rounds in random order, so other traffic affects all points alike.
+    # One point at a time: pinging them all at once adds 3-5 ms to the medians.
     for _ in range(PING_ROUNDS):
-        for ip, ms in zip(ips, times):
+        for ip, ms in random.sample(list(zip(ips, times)), len(ips)):
             if ip:
                 ms.extend(float(t) for t in ping_times(ip))
+    # Skip silent points: waiting for their status pages would take long.
+    with ThreadPoolExecutor(len(aps)) as pool:
+        statuses = list(pool.map(lambda ip, ms: read_status(ip) if ms else {}, ips, times))
 
     row = "{:<20} {:<15} {:<9} {:>8} {:>6} {:>9} {:>9} {:>9}"
     print(row.format("POINT", "IP", "HARDWARE", "UPTIME", "LOSS", "MEDIAN", "P90", "MAX"))

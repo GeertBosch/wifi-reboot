@@ -22,7 +22,7 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | --- | --- |
 | `./wifi-reboot setup` | Sign in and choose the network |
 | `./wifi-reboot check` | Test the sign-in, list the points and show router uptime; restarts nothing |
-| `./wifi-reboot test` | Ping each point and show latency, packet loss, uptime and hardware (about 30 seconds) |
+| `./wifi-reboot test` | Ping each point and show latency, packet loss, uptime and hardware (about 10 seconds) |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
