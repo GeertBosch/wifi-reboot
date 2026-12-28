@@ -36,6 +36,11 @@ The first run creates `.venv` and installs the required packages, so it needs an
 
 Uptime and hardware come from each point's own status page, `http://<ip>/api/v1/status`. `HARDWARE` is Google's codename for the device: `GALE` is the original Google Wifi, `MISTRAL` the Nest Wifi router. Both columns show `?` if the page can't be read; if the point does answer pings, the reason is printed below the table. The command fails if any point answers no pings at all.
 
+Notes below the table warn about things that can make the times look worse than they are:
+
+- **Wi-Fi scans by this Mac**: while it looks for networks, pings wait for 100 ms or more, which raises `P90` and `MAX` for every point. System Settings does this every 14 seconds while its Wi-Fi pane is open.
+- **High traffic**: more than 20 Mbps over the internet connection, as reported by Google with a delay of a few seconds, or to and from this Mac. Traffic between other devices in the home is not detected.
+
 ## Monitoring devices
 
 `monitor` only reads. It checks every 10 seconds (`--interval` to change) and logs a summary every 10 minutes: devices online, how often offline entries reappear in Google's list, and router uptime. To keep a log and stop the Mac from idle sleeping:

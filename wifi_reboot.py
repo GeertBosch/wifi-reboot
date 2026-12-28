@@ -46,6 +46,7 @@ VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
 ROUTER_IP = "192.168.86.1"
 PING_ROUNDS = 10
 PINGS_PER_ROUND = 5
+BUSY_MBPS = 20  # test notes traffic above this
 # macOS runs a missed job when the Mac next wakes. Never let that turn into a
 # mid-morning restart: scheduled runs only act this long after the set hour.
 WINDOW_MINUTES = 90
@@ -216,6 +217,88 @@ def read_status(ip, statuses, errors):
         time.sleep(0.5)
 
 
+def interface_to(ip):
+    """The network interface this Mac uses to reach an address, such as en0."""
+    out = subprocess.run(["/sbin/route", "-n", "get", ip], capture_output=True, text=True).stdout
+    found = re.search(r"interface: (\S+)", out)
+    return found[1] if found else None
+
+
+def interface_bytes(interface):
+    """Bytes this Mac has received and sent on an interface."""
+    out = subprocess.run(["/usr/sbin/netstat", "-ibn", "-I", interface],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) > 9 and parts[2].startswith("<Link"):
+            # Count from the end: the address column can be empty.
+            return int(parts[-5]), int(parts[-2])
+    return 0, 0
+
+
+def wifi_scans(interface, start, end):
+    """Did this Mac scan for Wi-Fi networks in this period, and who asked for it?"""
+    since = datetime.fromtimestamp(start - 10)  # the request can precede the test
+    try:
+        out = subprocess.run(
+            ["/usr/bin/log", "show", "--start", f"{since:%Y-%m-%d %H:%M:%S}", "--style", "ndjson",
+             "--predicate", 'process == "airportd" AND (eventMessage CONTAINS "BEGIN REQ [SCAN]"'
+                            ' OR eventMessage CONTAINS "Apple80211Scan:")'],
+            capture_output=True, text=True, timeout=10).stdout
+    except subprocess.TimeoutExpired:
+        return False, set()
+    scanned, apps = False, set()
+    for line in out.splitlines():
+        try:
+            event = json.loads(line)
+            message = event["eventMessage"]
+            when = datetime.strptime(event["timestamp"], "%Y-%m-%d %H:%M:%S.%f%z").timestamp()
+        except (ValueError, KeyError):
+            continue
+        if when - 5 > end:
+            break
+        if scan := re.search(r"ifname\['(\w+)'\], total time \[([\d.]+)\]", message):
+            took = float(scan[2])  # logged when done; near zero if nothing was scanned
+            if scan[1] == interface and took > 0.1 and when > start and when - took < end:
+                scanned = True
+        elif when < end and (app := re.search(r"proc=(.+?) bundleID=", message)):
+            settings = "com.apple.wifi-settings-extension" in message
+            apps.add("System Settings" if settings else app[1])
+    return scanned, apps
+
+
+def watch_traffic(group_id, token, samples, done):
+    """Collect Google's traffic figures, which it updates about every 5 seconds."""
+    while not done.is_set():
+        try:
+            samples.append(api("GET", f"/groups/{group_id}/realtimeMetrics?prettyPrint=false",
+                               token))
+        except (Failure, requests.RequestException, ValueError):
+            pass  # only used for a note
+        done.wait(2)
+
+
+def mbps(traffic):
+    """(down, up) in Mbps from a Google traffic record."""
+    return tuple(int(traffic.get(k, 0)) / 1e6 for k in ("receiveSpeedBps", "transmitSpeedBps"))
+
+
+def traffic_note(samples):
+    """Describe the busiest moment, or None if the network was never busy."""
+    busiest = max(samples, key=lambda s: sum(mbps(s.get("groupTraffic", {}))), default={})
+    down, up = mbps(busiest.get("groupTraffic", {}))
+    if down + up < BUSY_MBPS:
+        return None
+    # Google's figures lag, so this can be from a few seconds before the test.
+    note = (f"internet traffic reached {down:.0f} Mbps down, {up:.0f} Mbps up "
+            "during or just before the test")
+    top = max(busiest.get("stationMetrics", []), key=lambda m: sum(mbps(m.get("traffic", {}))),
+              default=None)
+    if top and (speed := sum(mbps(top.get("traffic", {})))) >= 1:
+        note += f" (busiest device: {station_name(top.get('station', {}))}, {speed:.0f} Mbps)"
+    return note
+
+
 def cmd_test(_):
     cfg = load()
     token = access_token(cfg)
@@ -240,6 +323,13 @@ def cmd_test(_):
     for reader in readers.values():
         reader.start()
 
+    interface = interface_to(next((ip for ip in ips if ip), ROUTER_IP))
+    samples, done = [], threading.Event()
+    threading.Thread(target=watch_traffic, args=(cfg["group_id"], token, samples, done),
+                     daemon=True).start()
+    before = interface_bytes(interface) if interface else (0, 0)
+    start = time.time()
+
     times = [[] for _ in aps]
     # Many short rounds in random order, so other traffic affects all points alike.
     # One point at a time: pinging them all at once adds 3-5 ms to the medians.
@@ -253,10 +343,13 @@ def cmd_test(_):
                     if n == 0 or ms:
                         job.result()
             print(".", end="", flush=True)
+    stop = time.time()
+    after = interface_bytes(interface) if interface else (0, 0)
     end = time.monotonic() + 6
     for ip, ms in zip(ips, times):
         if ms:
             readers[ip].join(max(0, end - time.monotonic()))
+    done.set()
     print(".", flush=True)
 
     row = "{:<20} {:<15} {:<9} {:>8} {:>6} {:>9} {:>9} {:>9}"
@@ -277,6 +370,18 @@ def cmd_test(_):
     for ap, ip, ms in zip(aps, ips, times):
         if ms and ip not in statuses:
             print(f"No status page from {point_name(ap)}: {errors.get(ip, 'no answer yet')}")
+    if note := traffic_note(samples):
+        print(f"Note: {note}. Times may be higher than usual.")
+    down, up = ((a - b) * 8 / 1e6 / (stop - start) for a, b in zip(after, before))
+    if down + up >= BUSY_MBPS:
+        print(f"Note: this Mac itself averaged {down:.0f} Mbps down, {up:.0f} Mbps up. "
+              "Times may be higher than usual.")
+    scanned, apps = wifi_scans(interface, start, stop)
+    if scanned:
+        print("Note: this Mac scanned for Wi-Fi networks during the test"
+              + (f", requested by {', '.join(sorted(apps))}" if apps else "")
+              + ". P90 and MAX may be too high."
+              + (" Close its Wi-Fi pane and test again." if "System Settings" in apps else ""))
     silent = [point_name(ap) for ap, ms in zip(aps, times) if not ms]
     if silent:
         raise Failure(f"No ping replies from: {', '.join(silent)}")
