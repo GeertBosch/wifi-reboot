@@ -22,13 +22,19 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | --- | --- |
 | `./wifi-reboot setup` | Sign in and choose the network |
 | `./wifi-reboot check` | Test the sign-in, list the points and show router uptime; restarts nothing |
-| `./wifi-reboot test` | Measure the speed from the main router to each point (about a minute) |
+| `./wifi-reboot test` | Ping each point and show latency, packet loss, uptime and model (about 30 seconds) |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
 | `./wifi-reboot uninstall` | Remove the nightly job |
 
 `reboot` waits until the network has restarted and is back online. Commands exit with status 1 on failure.
+
+## Testing the points
+
+`test` pings every point from this Mac, so the Mac must be on the same network. The times include the Mac's own Wi-Fi connection; use a wired Mac to see the mesh alone. Compare the points with each other: a point with packet loss or a much higher median than the rest probably has a poor connection. `P90` is the time that 90% of the replies beat.
+
+Uptime and model come from each point's own status page, `http://<ip>/api/v1/status`. They show `?` if the point doesn't answer. The command fails if any point answers no pings at all.
 
 ## Monitoring devices
 
@@ -70,7 +76,7 @@ The job points at this folder, so run `install` again if you move it.
 - **"Google rejected the saved sign-in"**: run `setup` again.
 - **"This account sees no Wifi network"**: check that the account is an Admin of the home in Google Home.
 - **Router uptime "not readable"**: the script expects the main router at `192.168.86.1`, the Google Wifi default. Restarts still work without it; the script then watches for the internet connection to drop instead.
-- **`test` reports aborted tests**: points refuse new tests after many in a row. Wait a while and try again.
+- **`test` reports no ping replies**: check that the point has power and that the Mac is on the main network, not the guest network or a VPN.
 
 ## Credits
 

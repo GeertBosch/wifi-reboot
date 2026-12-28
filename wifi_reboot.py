@@ -3,7 +3,8 @@
 
   setup      one-time Google sign-in, saves a token
   check      sign in and list the network; does not restart anything
-  test       mesh test: speed between the main router and each point (~1 min)
+  test       ping each point from this Mac; show latency, loss, uptime and
+             model (~30 s)
   monitor    list the devices online, then log joins, leaves and moves until
              Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
@@ -19,10 +20,13 @@ import getpass
 import json
 import os
 import plistlib
+import re
 import secrets
+import statistics
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,7 +41,9 @@ PLIST = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
 API = "https://googlehomefoyer-pa.googleapis.com/v2"
 VENDOR_URL = "https://www.wireshark.org/download/automated/data/manuf"
 VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
-ROUTER_STATUS = "http://192.168.86.1/api/v1/status"
+ROUTER_IP = "192.168.86.1"
+PING_ROUNDS = 5
+PINGS_PER_ROUND = 10
 # macOS runs a missed job when the Mac next wakes. Never let that turn into a
 # mid-morning restart: scheduled runs only act this long after the set hour.
 WINDOW_MINUTES = 90
@@ -106,15 +112,20 @@ def networks(token):
     return out
 
 
-def router_uptime():
-    """Seconds since the main router booted, or None if it can't be read."""
+def point_status(ip):
+    """The "system" part of a point's local status page, or {} if unreadable."""
     # curl, because macOS blocks Python from local devices in background jobs.
-    res = subprocess.run(["/usr/bin/curl", "-s", "-m", "4", ROUTER_STATUS],
+    res = subprocess.run(["/usr/bin/curl", "-s", "-m", "4", f"http://{ip}/api/v1/status"],
                          capture_output=True, text=True)
     try:
-        return json.loads(res.stdout)["system"]["uptime"]
+        return json.loads(res.stdout)["system"]
     except (ValueError, KeyError, TypeError):
-        return None
+        return {}
+
+
+def router_uptime():
+    """Seconds since the main router booted, or None if it can't be read."""
+    return point_status(ROUTER_IP).get("uptime")
 
 
 def online():
@@ -181,29 +192,20 @@ def cmd_check(_):
     print("Router uptime: " + (f"{up / 3600:.1f} hours" if up is not None else "not readable"))
 
 
-def mesh_results(group_id, token):
-    """Latest stored mesh test per point: {point id: (timestamp, Mbps)}"""
-    latest = {}
-    res = api("GET", f"/groups/{group_id}/meshSpeedTestResults?maxResultCount=50", token)
-    for r in res.get("speedTestResults", []):
-        new = (r["timestamp"], int(r.get("receiveSpeedBps", 0)) / 1e6)
-        latest[r["clientApId"]] = max(new, latest.get(r["clientApId"], new))
-    return latest
+def ping_times(ip):
+    """Round-trip times in ms of the pings that were answered."""
+    out = subprocess.run(["/sbin/ping", "-c", str(PINGS_PER_ROUND), "-i", "0.1", "-t", "3", ip],
+                         capture_output=True, text=True).stdout
+    # Keyed by sequence number, so a duplicate reply doesn't count twice.
+    return list(dict(re.findall(r"icmp_seq=(\d+) .*?time=([\d.]+)", out)).values())
 
 
-def mesh_test(group_id, ap_id, root_id, token):
-    """Test one point and return Mbps."""
-    before = mesh_results(group_id, token).get(ap_id)
-    api("POST", f"/accesspoints/{ap_id}/meshSpeedTest", token, {"serverApId": root_id})
-    # Only accept a new result, never the stored one from an earlier test.
-    end = time.monotonic() + 45
-    while (after := mesh_results(group_id, token).get(ap_id)) == before:
-        if time.monotonic() > end:
-            raise Failure("no result within 45 seconds")
-        time.sleep(2)
-    if after[1] <= 0:  # Google stores a negative speed when the point gives up
-        raise Failure("the point aborted the test")
-    return after[1]
+def read_status(ip):
+    """point_status, but retried: a busy point sometimes doesn't answer."""
+    for _ in range(3):
+        if status := point_status(ip):
+            return status
+    return {}
 
 
 def cmd_test(_):
@@ -213,26 +215,40 @@ def cmd_test(_):
                   if g["id"] == cfg["group_id"]), None)
     if group is None:
         raise Failure("The saved network is gone. Run setup again.")
-    aps = group["accessPoints"]
-    root = next((a for a in aps if a.get("accessPointProperties", {}).get("isGroupRoot")), None)
-    if root is None:
-        raise Failure("Could not tell which point is the main router.")
-    print(f"Speed from the main router ({point_name(root)}) to each point:")
-    failed = 0
-    # One at a time: simultaneous tests would compete for the same airtime.
-    for ap in aps:
-        if ap is root:
-            continue
-        print(f"  {point_name(ap):<20}", end="", flush=True)
-        try:
-            # No retry: after many tests in a row, points abort every new one.
-            mbps = mesh_test(group["id"], ap["id"], root["id"], token)
-            print(f"{mbps:6.0f} Mbps", flush=True)
-        except (Failure, requests.RequestException) as e:
-            failed += 1
-            print(f"FAILED: {e}", flush=True)
-    if failed:
-        raise Failure(f"{failed} of {len(aps) - 1} points could not be tested.")
+    # Main router first.
+    aps = sorted(group.get("accessPoints", []),
+                 key=lambda a: not a.get("accessPointProperties", {}).get("isGroupRoot"))
+    if not aps:
+        raise Failure("Google lists no points for this network.")
+    ips = [ap.get("accessPointProperties", {}).get("ipAddress") for ap in aps]
+    with ThreadPoolExecutor(len(aps)) as pool:
+        statuses = list(pool.map(lambda ip: read_status(ip) if ip else {}, ips))
+
+    sent = PING_ROUNDS * PINGS_PER_ROUND
+    print(f"Pinging {len(aps)} points from this Mac, {sent} times each...", flush=True)
+    times = [[] for _ in aps]
+    # Take turns, so a moment of bad Wi-Fi at this Mac affects all points alike,
+    # and one at a time, so the pings don't compete for airtime.
+    for _ in range(PING_ROUNDS):
+        for ip, ms in zip(ips, times):
+            if ip:
+                ms.extend(float(t) for t in ping_times(ip))
+
+    row = "{:<20} {:<15} {:<8} {:>8} {:>6} {:>9} {:>9} {:>9}"
+    print(row.format("POINT", "IP", "MODEL", "UPTIME", "LOSS", "MEDIAN", "P90", "MAX"))
+    for ap, ip, status, ms in zip(aps, ips, statuses, times):
+        up = status.get("uptime")
+        if ms:
+            p90 = statistics.quantiles(ms, n=10, method="inclusive")[-1] if len(ms) > 1 else ms[0]
+            delays = [f"{v:.1f} ms" for v in (statistics.median(ms), p90, max(ms))]
+        else:
+            delays = ["-"] * 3
+        print(row.format(point_name(ap)[:20], ip or "?", status.get("modelId", "?"),
+                         f"{up / 3600:.1f} h" if up is not None else "?",
+                         f"{100 * (sent - len(ms)) / sent:.0f}%" if ip else "-", *delays))
+    silent = [point_name(ap) for ap, ms in zip(aps, times) if not ms]
+    if silent:
+        raise Failure(f"No ping replies from: {', '.join(silent)}")
 
 
 def stations(group_id, token):
