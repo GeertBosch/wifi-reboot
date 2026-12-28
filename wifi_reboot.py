@@ -224,7 +224,7 @@ def cmd_test(_):
     ips = [ap.get("accessPointProperties", {}).get("ipAddress") for ap in aps]
 
     sent = PING_ROUNDS * PINGS_PER_ROUND
-    print(f"Pinging {len(aps)} points from this Mac, {sent} times each...", flush=True)
+    print(f"Pinging {len(aps)} points from this Mac, {sent} times each", end="", flush=True)
     times = [[] for _ in aps]
     # Many short rounds in random order, so other traffic affects all points alike.
     # One point at a time: pinging them all at once adds 3-5 ms to the medians.
@@ -232,9 +232,11 @@ def cmd_test(_):
         for ip, ms in random.sample(list(zip(ips, times)), len(ips)):
             if ip:
                 ms.extend(float(t) for t in ping_times(ip))
+        print(".", end="", flush=True)
     # Skip silent points: waiting for their status pages would take long.
     with ThreadPoolExecutor(len(aps)) as pool:
         statuses = list(pool.map(lambda ip, ms: read_status(ip) if ms else {}, ips, times))
+    print(".", flush=True)
 
     row = "{:<20} {:<15} {:<9} {:>8} {:>6} {:>9} {:>9} {:>9}"
     print(row.format("POINT", "IP", "HARDWARE", "UPTIME", "LOSS", "MEDIAN", "P90", "MAX"))
