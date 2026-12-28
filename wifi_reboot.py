@@ -195,7 +195,7 @@ def cmd_check(_):
 
 def ping_times(ip):
     """Round-trip times in ms of the pings that were answered."""
-    out = subprocess.run(["/sbin/ping", "-c", str(PINGS_PER_ROUND), "-i", "0.02", "-t", "1", ip],
+    out = subprocess.run(["/sbin/ping", "-c", str(PINGS_PER_ROUND), "-i", "0.01", "-t", "1", ip],
                          capture_output=True, text=True).stdout
     # Keyed by sequence number, so a duplicate reply doesn't count twice.
     return list(dict(re.findall(r"icmp_seq=(\d+) .*?time=([\d.]+)", out)).values())
