@@ -34,7 +34,7 @@ The first run creates `.venv` and installs the required packages, so it needs an
 
 `test` pings every point from this Mac, so the Mac must be on the same network. The times include the Mac's own Wi-Fi connection; use a wired Mac to see the mesh alone. Compare the points with each other: a point with packet loss or a much higher median than the rest probably has a poor connection. `P90` is the time that 90% of the replies beat.
 
-Uptime and hardware come from each point's own status page, `http://<ip>/api/v1/status`. `HARDWARE` is Google's codename for the device: `GALE` is the original Google Wifi, `MISTRAL` the Nest Wifi router. Both columns show `?` if the point doesn't answer. The command fails if any point answers no pings at all.
+Uptime and hardware come from each point's own status page, `http://<ip>/api/v1/status`. `HARDWARE` is Google's codename for the device: `GALE` is the original Google Wifi, `MISTRAL` the Nest Wifi router. Both columns show `?` if the page can't be read; if the point does answer pings, the reason is printed below the table. The command fails if any point answers no pings at all.
 
 ## Monitoring devices
 

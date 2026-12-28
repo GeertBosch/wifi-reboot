@@ -26,6 +26,7 @@ import secrets
 import statistics
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -201,12 +202,18 @@ def ping_times(ip):
     return list(dict(re.findall(r"icmp_seq=(\d+) .*?time=([\d.]+)", out)).values())
 
 
-def read_status(ip):
-    """point_status, but retried: a busy point sometimes doesn't answer."""
-    for _ in range(3):
-        if status := point_status(ip):
-            return status
-    return {}
+def read_status(ip, statuses, errors):
+    """Keep trying to read a point's status page; busy points can stall."""
+    end = time.monotonic() + 30
+    while time.monotonic() < end:
+        res = subprocess.run(["/usr/bin/curl", "-sS", "-m", "3", f"http://{ip}/api/v1/status"],
+                             capture_output=True, text=True)
+        try:
+            statuses[ip] = json.loads(res.stdout)["system"]
+            return
+        except (ValueError, KeyError, TypeError):
+            errors[ip] = res.stderr.strip() or "unexpected response"
+        time.sleep(0.5)
 
 
 def cmd_test(_):
@@ -225,22 +232,37 @@ def cmd_test(_):
 
     sent = PING_ROUNDS * PINGS_PER_ROUND
     print(f"Pinging {len(aps)} points from this Mac, {sent} times each", end="", flush=True)
+    # Read the status pages meanwhile, each in its own thread, so one that stalls
+    # affects no other. Daemon threads, so nothing waits for a dead point.
+    statuses, errors = {}, {}
+    readers = {ip: threading.Thread(target=read_status, args=(ip, statuses, errors), daemon=True)
+               for ip in ips if ip}
+    for reader in readers.values():
+        reader.start()
+
     times = [[] for _ in aps]
     # Many short rounds in random order, so other traffic affects all points alike.
     # One point at a time: pinging them all at once adds 3-5 ms to the medians.
-    for _ in range(PING_ROUNDS):
-        for ip, ms in random.sample(list(zip(ips, times)), len(ips)):
-            if ip:
-                ms.extend(float(t) for t in ping_times(ip))
-        print(".", end="", flush=True)
-    # Skip silent points: waiting for their status pages would take long.
-    with ThreadPoolExecutor(len(aps)) as pool:
-        statuses = list(pool.map(lambda ip, ms: read_status(ip) if ms else {}, ips, times))
+    # Only points that have yet to reply are pinged in the background after the
+    # first round, because waiting for those takes a second each time.
+    with ThreadPoolExecutor(PING_ROUNDS * len(aps)) as pool:
+        for n in range(PING_ROUNDS):
+            for ip, ms in random.sample(list(zip(ips, times)), len(ips)):
+                if ip:
+                    job = pool.submit(lambda ip, ms: ms.extend(map(float, ping_times(ip))), ip, ms)
+                    if n == 0 or ms:
+                        job.result()
+            print(".", end="", flush=True)
+    end = time.monotonic() + 6
+    for ip, ms in zip(ips, times):
+        if ms:
+            readers[ip].join(max(0, end - time.monotonic()))
     print(".", flush=True)
 
     row = "{:<20} {:<15} {:<9} {:>8} {:>6} {:>9} {:>9} {:>9}"
     print(row.format("POINT", "IP", "HARDWARE", "UPTIME", "LOSS", "MEDIAN", "P90", "MAX"))
-    for ap, ip, status, ms in zip(aps, ips, statuses, times):
+    for ap, ip, ms in zip(aps, ips, times):
+        status = statuses.get(ip, {})
         up = status.get("uptime")
         # Board codename, such as GALE (Google Wifi) or MISTRAL (Nest Wifi router).
         hardware = (status.get("hardwareId") or "?").split()[0]
@@ -252,6 +274,9 @@ def cmd_test(_):
         print(row.format(point_name(ap)[:20], ip or "?", hardware,
                          f"{up / 3600:.1f} h" if up is not None else "?",
                          f"{100 * (sent - len(ms)) / sent:.0f}%" if ip else "-", *delays))
+    for ap, ip, ms in zip(aps, ips, times):
+        if ms and ip not in statuses:
+            print(f"No status page from {point_name(ap)}: {errors.get(ip, 'no answer yet')}")
     silent = [point_name(ap) for ap, ms in zip(aps, times) if not ms]
     if silent:
         raise Failure(f"No ping replies from: {', '.join(silent)}")
