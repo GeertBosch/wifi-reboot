@@ -4,7 +4,7 @@
   setup      one-time Google sign-in, saves a token
   check      sign in and list the network; does not restart anything
   test       ping each point from this Mac; show latency, loss, uptime and
-             model (~30 s)
+             hardware (~30 s)
   monitor    list the devices online, then log joins, leaves and moves until
              Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
@@ -234,16 +234,18 @@ def cmd_test(_):
             if ip:
                 ms.extend(float(t) for t in ping_times(ip))
 
-    row = "{:<20} {:<15} {:<8} {:>8} {:>6} {:>9} {:>9} {:>9}"
-    print(row.format("POINT", "IP", "MODEL", "UPTIME", "LOSS", "MEDIAN", "P90", "MAX"))
+    row = "{:<20} {:<15} {:<9} {:>8} {:>6} {:>9} {:>9} {:>9}"
+    print(row.format("POINT", "IP", "HARDWARE", "UPTIME", "LOSS", "MEDIAN", "P90", "MAX"))
     for ap, ip, status, ms in zip(aps, ips, statuses, times):
         up = status.get("uptime")
+        # Board codename, such as GALE (Google Wifi) or MISTRAL (Nest Wifi router).
+        hardware = (status.get("hardwareId") or "?").split()[0]
         if ms:
             p90 = statistics.quantiles(ms, n=10, method="inclusive")[-1] if len(ms) > 1 else ms[0]
             delays = [f"{v:.1f} ms" for v in (statistics.median(ms), p90, max(ms))]
         else:
             delays = ["-"] * 3
-        print(row.format(point_name(ap)[:20], ip or "?", status.get("modelId", "?"),
+        print(row.format(point_name(ap)[:20], ip or "?", hardware,
                          f"{up / 3600:.1f} h" if up is not None else "?",
                          f"{100 * (sent - len(ms)) / sent:.0f}%" if ip else "-", *delays))
     silent = [point_name(ap) for ap, ms in zip(aps, times) if not ms]

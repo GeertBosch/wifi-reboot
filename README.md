@@ -22,7 +22,7 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | --- | --- |
 | `./wifi-reboot setup` | Sign in and choose the network |
 | `./wifi-reboot check` | Test the sign-in, list the points and show router uptime; restarts nothing |
-| `./wifi-reboot test` | Ping each point and show latency, packet loss, uptime and model (about 30 seconds) |
+| `./wifi-reboot test` | Ping each point and show latency, packet loss, uptime and hardware (about 30 seconds) |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
@@ -34,7 +34,7 @@ The first run creates `.venv` and installs the required packages, so it needs an
 
 `test` pings every point from this Mac, so the Mac must be on the same network. The times include the Mac's own Wi-Fi connection; use a wired Mac to see the mesh alone. Compare the points with each other: a point with packet loss or a much higher median than the rest probably has a poor connection. `P90` is the time that 90% of the replies beat.
 
-Uptime and model come from each point's own status page, `http://<ip>/api/v1/status`. They show `?` if the point doesn't answer. The command fails if any point answers no pings at all.
+Uptime and hardware come from each point's own status page, `http://<ip>/api/v1/status`. `HARDWARE` is Google's codename for the device: `GALE` is the original Google Wifi, `MISTRAL` the Nest Wifi router. Both columns show `?` if the point doesn't answer. The command fails if any point answers no pings at all.
 
 ## Monitoring devices
 
