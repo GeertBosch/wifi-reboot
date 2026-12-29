@@ -496,7 +496,8 @@ class Drawing(unittest.TestCase):
         state = full_state()
         wide = text(top.frame(state, 100, 34, BASE))
         self.assertIn(" rating ", wide)
-        self.assertIn("busiest minute", wide)
+        self.assertRegex(wide, r"↓ download .* total, max [\d.]+ MB \(\d+ kbps\) +│")
+        self.assertIn("busiest minute", text(top.frame(state, 120, 34, BASE)))
         medium = text(top.frame(state, 80, 34, BASE))
         self.assertRegex(medium, r"↓ download .* total, max [\d.]+ MB +│")
         self.assertNotIn(" rating ", medium)
@@ -508,6 +509,19 @@ class Drawing(unittest.TestCase):
         self.assertNotIn("busiest", short)
         self.assertIn("[1h]", short)
         self.assertIn("window too small", text(top.frame(state, 39, 30, BASE)))
+
+    def test_rate_of_the_busiest_period(self):
+        state = new_state()
+        for rng, seconds in (("1h", 60), ("24h", 3600), ("30d", 86400)):
+            # 1.5 MB/s is 12 Mbps
+            state.set_history(rng, history([(seconds, 1_500_000 * seconds, 0)]), BASE)
+            state.range = rng
+            down, up = (text([line]) for line in top.chart(state, 4, 80)[::5][:2])
+            self.assertIn(f"busiest {top.PER[rng]} ", down)
+            self.assertTrue(down.endswith("B (12.0 Mbps)"), down)
+            self.assertNotIn("bps", up)
+        for room, wanted in ((50, "max 130 GB (12.0 Mbps)"), (35, "max 130 GB")):
+            self.assertTrue(text(top.chart(state, 4, room)[:1]).endswith(wanted))
 
     def test_device_details(self):
         s = {**station("a", "ap2"), "wirelessCap": "CAP_VHT", "numberOfRxSpatialStream": 2,

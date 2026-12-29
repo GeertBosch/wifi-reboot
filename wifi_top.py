@@ -19,6 +19,7 @@ RANGES = ("live", "1h", "24h", "30d")
 BUCKET = {"1h": 60, "24h": 3600, "30d": 86400}  # seconds
 SPAN = {"1h": 3600, "24h": 86400, "30d": 30 * 86400}
 PER = {"1h": "minute", "24h": "hour", "30d": "day"}
+PER_SECONDS = {"1h": 60, "24h": 3600, "30d": 86400}
 INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600, "speeds": 60, "wired": 60}  # seconds between fetches
 SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to right
 MAX_SAMPLES = 720
@@ -802,11 +803,15 @@ def chart(state, rows_high, inner):
         if live:
             text = (f"now {rate(series[-1])}, peak {rate(max(series))} bit/s")
         else:
-            most = amount(max(series, default=0))
+            peak = max(series, default=0)
+            most = amount(peak)
+            speed = f" ({rate(peak * 8 / PER_SECONDS[state.range])}bps)" if peak else ""
             whole = f"{amount(sum(series)) if sum(series) else '0 B'} total"
-            text = f"{whole}, busiest {PER[state.range]} {most}"
-            if len(text) > inner - AXIS:  # rather than cut a number short
-                text = f"{whole}, max {most}"
+            busiest = f"{whole}, busiest {PER[state.range]} {most}"
+            shortest = f"{whole}, max {most}"
+            # The longest that fits, rather than cut a number short.
+            text = next((t for t in (busiest + speed, shortest + speed, busiest)
+                         if len(t) <= inner - AXIS), shortest)
         out.append([(f"{title:<11}", style), (text, "")])
         out += histogram(series[-shown:], rows_high, step, gap,
                          axis_rate if live else axis_amount, style)
