@@ -3,7 +3,7 @@
 
   setup      one-time Google sign-in, saves a token
   check      sign in and list the network; does not restart anything
-  test       ping each point from this Mac; show latency, loss, uptime and
+  ping       ping each point from this Mac; show latency, loss, uptime and
              hardware (~10 s)
   speed      measure the speed of the internet connection and between the main
              router and each point, with Google's own tests (~2 min);
@@ -55,7 +55,7 @@ VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
 ROUTER_IP = "192.168.86.1"
 PING_ROUNDS = 10
 PINGS_PER_ROUND = 5
-BUSY_MBPS = 20  # test notes traffic above this
+BUSY_MBPS = 20  # ping notes traffic above this
 # macOS runs a missed job when the Mac next wakes. Never let that turn into a
 # mid-morning restart: scheduled runs only act this long after the set hour.
 WINDOW_MINUTES = 90
@@ -245,6 +245,31 @@ def interface_to(ip):
     return found[1] if found else None
 
 
+def on_local_network(ip):
+    """Does this Mac reach an address directly, rather than through a router or VPN?"""
+    out = subprocess.run(["/sbin/route", "-n", "get", ip], capture_output=True, text=True).stdout
+    return bool(re.search(r"interface: (?!utun|ppp|ipsec)", out)
+                and not re.search(r"destination: default|flags: <.*\bGATEWAY\b", out))
+
+
+def check_same_network(ips):
+    """Fail right away if this Mac is elsewhere, where the points can't answer."""
+    if any(map(on_local_network, ips)):
+        return
+    # Some routers and VPNs do pass pings on, so give the points a second to answer.
+    pings = [subprocess.Popen(["/sbin/ping", "-c", "1", "-t", "1", ip],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             for ip in ips]
+    if 0 in [ping.wait() for ping in pings]:
+        return
+    interface = interface_to(ips[0])
+    mine = subprocess.run(["/usr/sbin/ipconfig", "getifaddr", interface or ""],
+                          capture_output=True, text=True).stdout.strip()
+    raise Failure("Not on the same network as the points.\n"
+                  + (f"This Mac is at {mine}, the main router at {ips[0]}." if mine
+                     else f"The main router is at {ips[0]}."))
+
+
 def interface_bytes(interface):
     """Bytes this Mac has received and sent on an interface."""
     out = subprocess.run(["/usr/sbin/netstat", "-ibn", "-I", interface],
@@ -259,7 +284,7 @@ def interface_bytes(interface):
 
 def wifi_scans(interface, start, end):
     """Did this Mac scan for Wi-Fi networks in this period, and who asked for it?"""
-    since = datetime.fromtimestamp(start - 10)  # the request can precede the test
+    since = datetime.fromtimestamp(start - 10)  # the request can precede the pings
     try:
         out = subprocess.run(
             ["/usr/bin/log", "show", "--start", f"{since:%Y-%m-%d %H:%M:%S}", "--style", "ndjson",
@@ -310,9 +335,9 @@ def traffic_notes(samples):
     down, up = mbps(busiest.get("groupTraffic", {}))
     if down + up < BUSY_MBPS:
         return []
-    # Google's figures lag, so this can be from a few seconds before the test.
+    # Google's figures lag, so this can be from a few seconds before the pings.
     notes = [f"internet traffic reached {down:.0f} Mbps down, {up:.0f} Mbps up "
-             "during or just before the test."]
+             "during or just before the pings."]
     top = max(busiest.get("stationMetrics", []), key=lambda m: sum(mbps(m.get("traffic", {}))),
               default=None)
     if top and (speed := sum(mbps(top.get("traffic", {})))) >= 1:
@@ -321,7 +346,7 @@ def traffic_notes(samples):
     return notes
 
 
-def cmd_test(_):
+def cmd_ping(_):
     cfg = load()
     token = access_token(cfg)
     group = saved_group(cfg, token)
@@ -330,6 +355,7 @@ def cmd_test(_):
     if not aps:
         raise Failure("Google lists no points for this network.")
     ips = [ap.get("accessPointProperties", {}).get("ipAddress") for ap in aps]
+    check_same_network([ip for ip in ips if ip] or [ROUTER_IP])
 
     sent = PING_ROUNDS * PINGS_PER_ROUND
     print(f"Pinging {len(aps)} points from this Mac, {sent} times each", end="", flush=True)
@@ -396,7 +422,7 @@ def cmd_test(_):
         notes.append("times may be higher than usual because of this traffic.")
     scanned, apps = wifi_scans(interface, start, stop)
     if scanned:
-        notes.append("this Mac scanned for Wi-Fi networks during the test, "
+        notes.append("this Mac scanned for Wi-Fi networks during the pings, "
                      "P90 and MAX may be affected.")
         if "System Settings" in apps:
             notes.append("the scan was caused by the System Settings Wi-Fi pane "
@@ -951,7 +977,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("setup", "check", "test", "speed", "top", "monitor", "reboot", "install",
+    for name in ("setup", "check", "ping", "speed", "top", "monitor", "reboot", "install",
                  "uninstall"):
         sub.add_parser(name)
     sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
