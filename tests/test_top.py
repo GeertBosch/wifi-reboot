@@ -165,7 +165,7 @@ class Devices(unittest.TestCase):
         state.add_live(response, BASE)
         gone = station("g", connected=False, name="Beacon")
         state.set_history("1h", history([(60, 9, 9)], [(gone, [(60, 9, 0)])]), BASE)
-        orders = {"now": "fedcbga", "range": "gfedcba", "name": "bgfcead", "point": "edbfcag",
+        orders = {"now": "fedcbga", "range": "gfedcba", "name": "bgfcead", "point": "dbfcaeg",
                   "rating": "bfcaedg"}
 
         def check(width, *wanted, key="s"):
@@ -556,7 +556,7 @@ class Drawing(unittest.TestCase):
                  (station("b", "ap2"), rated("Great", 100), ("OK 48", "ok")),
                  (station("c", "ap2"), rated("Weak", 0), ("Weak", "weak")),
                  (station("d", "ap2"), rated("OK", 50), ("OK 48", "ok")),
-                 ({**station("e", "ap2"), **wire}, None, ("OK 48", "ok")),
+                 ({**station("e", "ap2"), **wire}, None, ("wired", "")),
                  ({**station("f"), **wire}, None, ("wired", "")),
                  (station("g", "ap2"), None, ("", "")))
         response = live(*[(s, 1, 1) for s, _, _ in cases])
@@ -597,6 +597,31 @@ class Drawing(unittest.TestCase):
                             for line in lines for t, style in line))
         state.press("down")
         self.assertRegex(text(top.frame(state, 80, 34, BASE)), f"status +paused until {until}")
+
+    def test_wired_devices_are_on_an_unknown_point(self):
+        state = new_state()
+        state.router, state.restart = "ap1", lambda point: self.fail("restarted")
+        wired = {**station("a", "ap1"), "connectionType": "WIRED"}
+        state.add_live(live((wired, 9, 9), (station("bb", "ap2"), 1, 1)), BASE)
+        self.assertEqual({r["id"]: r["point"] for r in state.rows()},
+                         {"a": "unknown", "bb": "Greenhouse"})
+        counts = text(top.point_details(state, 36, 10, BASE))
+        self.assertRegex(counts, r"Attic .* 0\n")
+        self.assertRegex(counts, r"Greenhouse .* 1")
+        state.set_wired({"ap1": True, "ap2": False}, BASE)
+        state.set_wired({}, BASE)  # no answer: keep what is known
+        for width in range(top.PANEL_MIN, top.PANEL_MAX + 1):
+            lines = [text([x]) for x in top.point_details(state, width, 10, BASE)]
+            self.assertTrue(lines[1].endswith("  0+wired"), lines[1])
+            self.assertTrue(lines[2].endswith("  1"), lines[2])
+            self.assertLessEqual(max(map(len, lines)), width)
+        state.selected = "a"
+        screen = text(top.details(state, 36, 10, BASE))
+        self.assertRegex(screen, "point +unknown")
+        self.assertNotIn("to router", screen)
+        state.press("r")
+        self.assertIsNone(state.confirm)
+        self.assertIn("wired device", state.notice[0])
 
     def test_mac_lookups(self):
         state = new_state()

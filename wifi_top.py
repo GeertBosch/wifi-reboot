@@ -19,7 +19,7 @@ RANGES = ("live", "1h", "24h", "30d")
 BUCKET = {"1h": 60, "24h": 3600, "30d": 86400}  # seconds
 SPAN = {"1h": 3600, "24h": 86400, "30d": 30 * 86400}
 PER = {"1h": "minute", "24h": "hour", "30d": "day"}
-INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600, "speeds": 60}  # seconds between fetches
+INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600, "speeds": 60, "wired": 60}  # seconds between fetches
 SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to right
 MAX_SAMPLES = 720
 SORT_SECONDS = 30
@@ -346,6 +346,7 @@ class State:
         self.live_stations = {}
         self.quality, self.mesh = {}, {}  # ratings by station and by point id
         self.speeds = None  # mesh speed tests by point id, once loaded
+        self.wired = {}  # point id -> is something plugged into it? Only those known
         self.macs = {}  # (station id, IP) -> (MAC, vendor), ("", "") if not found
         self.looked_up = {}  # (station id, IP) -> when
         self.history = {}
@@ -385,6 +386,12 @@ class State:
             self.speeds = speeds
             self.updated["speeds"] = now
             self.errors.pop("speeds", None)
+
+    def set_wired(self, found, now):
+        with self.lock:
+            self.wired.update(found)  # a point that didn't answer keeps its last state
+            self.updated["wired"] = now
+            self.errors.pop("wired", None)
 
     def to_router(self, point, now):
         """(speed, age) of a point's last mesh speed test, as text."""
@@ -451,11 +458,10 @@ class State:
     def rating(self, station):
         """(text, style) of the weakest connection between a device and the main router."""
         own = self.quality.get(station["id"])
-        mesh = self.mesh.get(station.get("apId"))
+        mesh = self.mesh.get(point_id(station))
         if not own:
-            if station.get("connectionType") != "WIRED":
-                return "", ""  # the point's rating alone could look too good
-            return mesh or ("wired", "")
+            # Without its own rating, the point's alone could look too good.
+            return ("wired" if station.get("connectionType") == "WIRED" else "", "")
         return min(own, mesh, key=rank) if mesh else own
 
     def label(self, func, station):
@@ -484,7 +490,7 @@ class State:
             used = total(history["dev"].get(i, [])) if history else (0, 0)
             if not online and not sum(used):
                 continue
-            point = self.points.get(s.get("apId"), "?") if online else "offline"
+            point = point_label(s, self.points) if online else "offline"
             row = {"id": i, "name": self.label(self.name, s), "point": clean(point),
                    "rating": self.rating(s) if online else ("", ""), "online": online,
                    "paused": online and bool(paused(s, 0)),
@@ -571,6 +577,8 @@ class State:
             self.tell("Select a device first, to restart its point")
         elif not online:
             self.tell("This device is offline, so it is on no point")
+        elif station.get("connectionType") == "WIRED":
+            self.tell("Google doesn't say which point a wired device is on")
         elif station.get("apId") not in self.points:
             self.tell("Google doesn't say which point this device is on")
         else:
@@ -823,6 +831,17 @@ def last_seen(station):
     return time.strftime("%b %d %H:%M", time.localtime(t))
 
 
+def point_id(station):
+    """The point a device is on; None if wired, as Google then always says the main router."""
+    return None if station.get("connectionType") == "WIRED" else station.get("apId")
+
+
+def point_label(station, points):
+    if station.get("connectionType") == "WIRED":
+        return "unknown"
+    return points.get(point_id(station), "?")
+
+
 def device_details(state, station, online, width, now):
     """Lines about a device, most important first; what Google doesn't tell is left out."""
     def known(key):
@@ -833,7 +852,7 @@ def device_details(state, station, online, width, now):
     mac, vendor = state.macs.get(pair, ("", ""))
     if not mac and online and ip:
         mac = "not found" if pair in state.macs else "looking up…"
-    point = station.get("apId")
+    point = point_id(station)
     cap = known("wirelessCap")
     link = state.label(state.link, station) if online else ""
     wifi = WIFI.get(cap, cap.removeprefix("CAP_"))
@@ -843,8 +862,8 @@ def device_details(state, station, online, width, now):
     if online and link and width == PANEL_MAX:
         device.append((f" · {link}" if rated else link, ""))
         link = ""
-    point_name = clean(state.points.get(point, "?")) if online else ""
-    speed, tested = state.to_router(point, now) if online and point != state.router else ("", "")
+    point_name = clean(point_label(station, state.points)) if online else ""
+    speed, tested = state.to_router(point, now) if online and point and point != state.router else ("", "")
     if tested:
         speed += f" · {tested} ago"
     streams = number(station, "numberOfRxSpatialStream")
@@ -866,21 +885,23 @@ def device_details(state, station, online, width, now):
 
 def point_details(state, width, height, now):
     """The points, with the speed of their connection to the router and their devices."""
-    aged = 8 if width == PANEL_MAX else 0  # width of the column with the age of the speed
-    name = width - 18 - aged
-    out = [[(pad("point", name) + " to router" + pad("tested", aged, True) + " devices", "dim")]]
+    aged = 7 if width == PANEL_MAX else 0  # width of the column with the age of the speed
+    left = width - aged - 9  # name and speed; the rest is for " 17+wired"
+    out = [[(pad("point", left - 9) + "to router" + pad("tested", aged, True) + " devices",
+             "dim")]]
     counts = {}
     for s in state.live_stations.values():
         if s.get("connected"):
-            counts[s.get("apId")] = counts.get(s.get("apId"), 0) + 1
+            counts[point_id(s)] = counts.get(point_id(s), 0) + 1
     order = sorted(state.points, key=lambda i: (i != state.router, state.points[i].casefold()))
     for i in order:
         speed, tested = state.to_router(i, now)
         count = str(counts.get(i, 0))
         if not state.samples:
             count = "…"
-        out.append([(pad(clean(state.points[i]), name) + " " + pad(speed, 9, True)
-                     + pad(tested, aged, True) + f"{count:>8}", "")])
+        plug = "+wired" if state.wired.get(i) else ""
+        out.append([(pad(clean(state.points[i]), left - 1 - len(speed)) + " " + speed
+                     + pad(tested, aged, True) + f"{count:>3}{plug}", "")])
     if len(out) > height:
         out[height - 1:] = [[(f"and {len(out) - height + 1} more", "dim")]]
     return out
@@ -926,7 +947,7 @@ def question(state, room):
                 return start + name + ending
         return start + pad(name, room - len(start) - 5) + "? y/n"
     count = sum(1 for s in state.live_stations.values()
-                if s.get("connected") and s.get("apId") == point)
+                if s.get("connected") and point_id(s) == point)
     effect = f" Its {count} devices disconnect." if count != 1 else " Its 1 device disconnects."
     if point == state.router:
         effect = " The whole network goes offline."
@@ -1092,6 +1113,8 @@ def worker(state, rng, fetch, errors, stop):
                 state.add_live(fetch(), time.time())
             elif rng == "speeds":
                 state.set_speeds(fetch(), time.time())
+            elif rng == "wired":
+                state.set_wired(fetch(), time.time())
             else:
                 state.set_history(rng, fetch(rng), time.time())
         except Exception as e:
@@ -1217,13 +1240,14 @@ def avoid_repeat():
 
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
-        fetch_speeds=None, restart=None, pause=None, is_self=None):
+        fetch_speeds=None, restart=None, pause=None, is_self=None, fetch_wired=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
     the given id, waits until it is back and returns a message. pause does the same for
     pausing a device, given its id and True, or unpausing it, given False.
     is_self tells whether a station is this computer, which can't be paused.
+    fetch_wired returns {point id: is something plugged into it?}.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1244,6 +1268,8 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     fetches = {rng: fetch_live if rng == "live" else fetch_history for rng in RANGES}
     if fetch_speeds:
         fetches["speeds"] = fetch_speeds
+    if fetch_wired:
+        fetches["wired"] = fetch_wired
     for rng, fetch in fetches.items():
         threading.Thread(target=worker, args=(state, rng, fetch, errors, stop),
                          daemon=True).start()

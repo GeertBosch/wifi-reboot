@@ -138,15 +138,42 @@ def is_main_router(ap):
     return bool(ap.get("accessPointProperties", {}).get("isGroupRoot"))
 
 
-def point_status(ip):
-    """The "system" part of a point's local status page, or {} if unreadable."""
+def status_page(ip):
+    """A point's local status page, or {} if unreadable."""
     # curl, because macOS blocks Python from local devices in background jobs.
     res = subprocess.run(["/usr/bin/curl", "-s", "-m", "4", f"http://{ip}/api/v1/status"],
                          capture_output=True, text=True)
     try:
-        return json.loads(res.stdout)["system"]
-    except (ValueError, KeyError, TypeError):
+        page = json.loads(res.stdout)
+    except ValueError:
         return {}
+    return page if isinstance(page, dict) else {}
+
+
+def point_status(ip):
+    """The "system" part of a point's local status page, or {} if unreadable."""
+    system = status_page(ip).get("system")
+    return system if isinstance(system, dict) else {}
+
+
+def has_wired(page, is_router):
+    """Is something plugged into a point, by its status page? None if it doesn't say."""
+    try:
+        # The main router's other port is for the internet; other points use both for devices.
+        return bool(page["system"]["lan0Link"]
+                    or not is_router and page["wan"]["ethernetLink"])
+    except (KeyError, TypeError):
+        return None
+
+
+def wired_points(aps):
+    """{point id: is something plugged into it?} for the points that answer."""
+    ips = {ap["id"]: ap.get("accessPointProperties", {}).get("ipAddress") for ap in aps}
+    aps = [ap for ap in aps if ips[ap["id"]]]
+    with ThreadPoolExecutor(max(1, len(aps))) as pool:
+        pages = pool.map(lambda ap: status_page(ips[ap["id"]]), aps)
+        found = {ap["id"]: has_wired(page, is_main_router(ap)) for ap, page in zip(aps, pages)}
+    return {i: wired for i, wired in found.items() if wired is not None}
 
 
 def router_uptime():
@@ -692,11 +719,11 @@ def print_stations(found, points, vendors):
     macs = mac_addresses([s["ipAddress"] for s in online if s.get("ipAddress")])
     row = "{:<28} {:<15} {:<8} {:<16} {:<17} {}"
     print(row.format("DEVICE", "IP", "LINK", "POINT", "MAC", "VENDOR"))
-    for s in sorted(online, key=lambda s: (points.get(s.get("apId"), "?"),
+    for s in sorted(online, key=lambda s: (wifi_top.point_label(s, points),
                                            station_name(s).lower())):
         mac = macs.get(s.get("ipAddress"), "")
         print(row.format(station_name(s)[:28], s.get("ipAddress", "?"), station_link(s),
-                         points.get(s.get("apId"), "?")[:16], mac,
+                         wifi_top.point_label(s, points)[:16], mac,
                          vendor(mac, vendors)).rstrip())
     print(f"{len(online)} online, {len(found) - len(online)} offline entries remembered by Google",
           flush=True)
@@ -717,13 +744,13 @@ def station_changes(old, new, before, history, points, vendors):
         maker = vendor(mac, vendors)
         earlier = history.activity(before[i]) if i in before else "was not in Google's list"
         out.append(f"JOINED       {station_name(s)}  {s.get('ipAddress', '?')}  "
-                   f"{station_link(s)}  {points.get(s.get('apId'), '?')}  "
+                   f"{station_link(s)}  {wifi_top.point_label(s, points)}  "
                    + (f"{mac}  " if mac else "") + (f"{maker}  " if maker else "")
                    + f"({earlier})")
     for i in old.keys() - new.keys():
         out.append(f"LEFT         {station_name(old[i])}")
     for i in old.keys() & new.keys():
-        a, b = (points.get(s.get("apId"), "?") for s in (old[i], new[i]))
+        a, b = (wifi_top.point_label(s, points) for s in (old[i], new[i]))
         if a != b:
             out.append(f"MOVED        {station_name(new[i])}  {a} -> {b}")
     return sorted(out)
@@ -798,7 +825,8 @@ def cmd_top(_):
         wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,),
                      router, lookup, source.speeds,
                      lambda point: restart_point(by_id[point], source.call),
-                     lambda i, pause: pause_station(i, pause, source), is_this_mac)
+                     lambda i, pause: pause_station(i, pause, source), is_this_mac,
+                     lambda: wired_points(aps))
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 

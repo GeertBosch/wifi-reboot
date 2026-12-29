@@ -68,7 +68,7 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 `top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you pause a device with `p` or restart a point with `r`. Rates are in bits per second, totals in bytes.
 
-In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Devices wired to the main router have no rating and show `wired`.
+In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Wired devices have no rating and show `wired`.
 
 A device whose internet access is paused, here or in Google Home, shows `paused` instead of its download rate. Select it to see until when, if the pause has an end.
 
@@ -86,7 +86,7 @@ A device whose internet access is paused, here or in Google Home, shows `paused`
 In a window of at least 76 columns and 16 lines, the details are next to the histograms:
 
 - **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
-- **For the internet connection**: every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online.
+- **For the internet connection**: every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
 The speeds to the main router come from the last `./wifi-reboot speed --mesh`. `top` never runs a test itself, but shows new results within about a minute.
 
@@ -99,6 +99,7 @@ Sorting by rating puts the weakest connection first. Sorting by rate or total ad
 What Google's figures do and don't show:
 
 - **Internet traffic only**: the history leaves out transfers between devices at home.
+- **Wired devices are on an unknown point**: Google reports the main router for all of them, even those wired to another point. `top` and `monitor` therefore show their point as `unknown`, `r` doesn't work on them, and the number of devices per point leaves them out.
 - **No usage per point**: Google doesn't report it, so `top` only shows which point each device is on.
 - **The last hour is late**: it ends about 10 minutes ago. Google also spreads usage over blocks of about 5 minutes, so short bursts look lower and wider.
 - **Ranges may disagree**: Google counts 24h and 30d separately, so the newest day in 30d can differ from the 24h total. If a device is listed twice, its usage can be split differently too.

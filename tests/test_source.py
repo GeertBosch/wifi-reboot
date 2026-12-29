@@ -62,5 +62,18 @@ class UsageSourceTest(unittest.TestCase):
         self.assertEqual((len(times), times[-1]), (60, 1079 * 60))
 
 
+class Wired(unittest.TestCase):
+    def test_what_is_plugged_in(self):
+        def page(lan, wan):
+            return {"system": {"lan0Link": lan}, "wan": {"ethernetLink": wan}}
+
+        for status, is_router, wanted in (
+                (page(True, True), True, True), (page(False, True), True, False),
+                (page(True, False), False, True), (page(False, True), False, True),
+                (page(False, False), False, False), ({}, False, None),
+                ({"system": None}, True, None)):
+            self.assertIs(wifi_reboot.has_wired(status, is_router), wanted)
+
+
 if __name__ == "__main__":
     unittest.main()
