@@ -20,7 +20,8 @@ BUCKET = {"1h": 60, "24h": 3600, "30d": 86400}  # seconds
 SPAN = {"1h": 3600, "24h": 86400, "30d": 30 * 86400}
 PER = {"1h": "minute", "24h": "hour", "30d": "day"}
 PER_SECONDS = {"1h": 60, "24h": 3600, "30d": 86400}
-INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600, "speeds": 60, "wired": 60}  # seconds between fetches
+INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600,  # seconds between fetches
+            "speeds": 60, "speed test": 60, "wired": 60}
 SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to right
 MAX_SAMPLES = 720
 SORT_SECONDS = 30
@@ -68,6 +69,8 @@ HELP = (
     "• Ratings are Google's own. On a point other than the main router they seem to be "
     "capped by a value that is the same for all points, whatever their speed.",
     "• The speed to the router is from the last 'wifi-reboot speed --mesh'.",
+    "• The speed of the internet connection is from the last test Google has stored, such as "
+    "by 'wifi-reboot speed --internet'.",
     "• MAC addresses come from pinging the devices, so this Mac must be on the same network.",
 )
 
@@ -281,6 +284,18 @@ def parse_speeds(response):
     return out
 
 
+def parse_speed_test(response):
+    """(download, upload, when) of the newest internet speed test; None if there is none.
+
+    The speeds are in bits per second, and 0 for an aborted test.
+    """
+    if not isinstance(response, dict):
+        raise ValueError("unexpected response")
+    return max(((number(r, "receiveWanSpeedBps"), number(r, "transmitWanSpeedBps"), t)
+                for r in dicts(response.get("speedTestResults"))
+                if (t := timestamp(r.get("timestamp")))), key=lambda r: r[2], default=None)
+
+
 def timestamp(text):
     try:
         parsed = datetime.strptime(str(text)[:19], "%Y-%m-%dT%H:%M:%S")
@@ -347,6 +362,7 @@ class State:
         self.live_stations = {}
         self.quality, self.mesh = {}, {}  # ratings by station and by point id
         self.speeds = None  # mesh speed tests by point id, once loaded
+        self.speed_test = None  # the last internet speed test, if there is any
         self.wired = {}  # point id -> is something plugged into it? Only those known
         self.macs = {}  # (station id, IP) -> (MAC, vendor), ("", "") if not found
         self.looked_up = {}  # (station id, IP) -> when
@@ -387,6 +403,13 @@ class State:
             self.speeds = speeds
             self.updated["speeds"] = now
             self.errors.pop("speeds", None)
+
+    def set_speed_test(self, response, now):
+        result = parse_speed_test(response)
+        with self.lock:
+            self.speed_test = result
+            self.updated["speed test"] = now
+            self.errors.pop("speed test", None)
 
     def set_wired(self, found, now):
         with self.lock:
@@ -888,6 +911,23 @@ def device_details(state, station, online, width, now):
             if any(text for text, _ in value)]
 
 
+def internet_details(state, width, now):
+    """A line with the result of the last internet speed test."""
+    name = (f"{'internet':<10}", "dim")
+    if state.speed_test is None:
+        return [name, ("untested" if "speed test" in state.updated else "…", "")]
+    down, up, t = state.speed_test
+    if down and up:
+        result = [(f"↓{down / 1e6:.0f}", "down"), (" ", ""), (f"↑{up / 1e6:.0f}", "up"),
+                  (" Mbps", "")]
+    else:
+        result = [("test failed", "")]
+    tested = f" · {age(now - t)} ago"
+    if sum(text_width(text) for text, _ in [name, *result]) + len(tested) <= width:
+        result.append((tested, ""))
+    return [name, *result]
+
+
 def point_details(state, width, height, now):
     """The points, with the speed of their connection to the router and their devices."""
     aged = 7 if width == PANEL_MAX else 0  # width of the column with the age of the speed
@@ -915,7 +955,8 @@ def point_details(state, width, height, now):
 def details(state, width, height, now):
     """What the panel shows for the selection: exactly height lines."""
     if state.selected is None:
-        lines = point_details(state, width, height, now)
+        lines = [internet_details(state, width, now),
+                 *point_details(state, width, height - 1, now)]
     else:
         station, online = state.stations().get(state.selected, (None, False))
         lines = device_details(state, station, online, width, now) if station else []
@@ -1118,6 +1159,8 @@ def worker(state, rng, fetch, errors, stop):
                 state.add_live(fetch(), time.time())
             elif rng == "speeds":
                 state.set_speeds(fetch(), time.time())
+            elif rng == "speed test":
+                state.set_speed_test(fetch(), time.time())
             elif rng == "wired":
                 state.set_wired(fetch(), time.time())
             else:
@@ -1245,7 +1288,8 @@ def avoid_repeat():
 
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
-        fetch_speeds=None, restart=None, pause=None, is_self=None, fetch_wired=None):
+        fetch_speeds=None, restart=None, pause=None, is_self=None, fetch_wired=None,
+        fetch_speed_test=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
@@ -1273,6 +1317,8 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     fetches = {rng: fetch_live if rng == "live" else fetch_history for rng in RANGES}
     if fetch_speeds:
         fetches["speeds"] = fetch_speeds
+    if fetch_speed_test:
+        fetches["speed test"] = fetch_speed_test
     if fetch_wired:
         fetches["wired"] = fetch_wired
     for rng, fetch in fetches.items():

@@ -86,9 +86,9 @@ A device whose internet access is paused, here or in Google Home, shows `paused`
 In a window of at least 76 columns and 16 lines, the details are next to the histograms:
 
 - **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
-- **For the internet connection**: every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
+- **For the internet connection**: the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
-The speeds to the main router come from the last `./wifi-reboot speed --mesh`. `top` never runs a test itself, but shows new results within about a minute.
+The speeds to the main router come from the last `./wifi-reboot speed --mesh`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` never runs a test itself, but shows new results within about a minute.
 
 Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network.
 

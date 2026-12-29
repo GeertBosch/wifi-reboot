@@ -797,6 +797,11 @@ class UsageSource:
         """The stored results of mesh speed tests; doesn't run any."""
         return self.get("meshSpeedTestResults?maxResultCount=50&prettyPrint=false")
 
+    def speed_test(self):
+        """The stored result of the last internet speed test; doesn't run one."""
+        # Google answers HTTP 500 when asked for more than one result here.
+        return self.get("speedTestResults?maxResultCount=1&prettyPrint=false")
+
     def history(self, rng):
         size, span = self.HISTORY[rng]
         end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -826,7 +831,7 @@ def cmd_top(_):
                      router, lookup, source.speeds,
                      lambda point: restart_point(by_id[point], source.call),
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
-                     lambda: wired_points(aps))
+                     lambda: wired_points(aps), source.speed_test)
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 

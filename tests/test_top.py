@@ -561,6 +561,34 @@ class Drawing(unittest.TestCase):
         state.add_live({}, BASE + 5)  # offline, but with usage in this hour
         self.assertRegex(text(top.frame(state, 100, 34, BASE)), "status +offline")
 
+    def test_last_internet_speed_test(self):
+        def result(down, up, ago=10800):
+            return {"speedTestResults": [{"timestamp": stamp(BASE - ago),
+                                          "receiveWanSpeedBps": down, "transmitWanSpeedBps": up}]}
+
+        state = full_state()
+        state.selected = None
+
+        def line(width):
+            shown = text(top.details(state, width, 7, BASE)[:1])
+            self.assertLessEqual(len(shown), width)
+            return shown
+
+        self.assertEqual(line(40), "internet  …")
+        with self.assertRaises(ValueError):
+            state.set_speed_test([], BASE)
+        for response, wanted in (
+                ({}, "untested"), ({"speedTestResults": [{}, None]}, "untested"),
+                (result("808569856", "739299904"), "↓809 ↑739 Mbps · 3 h ago"),
+                (result("-8", "-8"), "test failed · 3 h ago")):
+            state.set_speed_test(response, BASE)
+            self.assertEqual(line(40), f"internet  {wanted}")
+        state.set_speed_test(result("9400000000", "9300000000", 600), BASE)
+        self.assertEqual(line(28), "internet  ↓9400 ↑9300 Mbps")
+        self.assertIn("↓9400 ↑9300 Mbps", text(top.frame(state, 100, 34, BASE)))
+        state.press("down")
+        self.assertNotIn("↓9400", text(top.frame(state, 100, 34, BASE)))
+
     def test_list_shows_the_weakest_connection(self):
         def rated(word, score):
             return {"speedRating": word.upper(), "speedText": word, "numericSpeedRating": score}
