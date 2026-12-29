@@ -13,7 +13,7 @@
   monitor    list the devices online, then log joins, leaves and moves until
              Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
-  reboot     restart the whole network now
+  reboot     restart the whole network now; --point NAME to restart one point
   install    run every night at 03:00 (launchd); --hour to change
   uninstall  remove the nightly job
 
@@ -714,22 +714,30 @@ class UsageSource:
         self.lock = threading.Lock()
 
     def get(self, path):
+        return self.call("GET", f"/groups/{self.cfg['group_id']}/{path}")
+
+    def call(self, method, path):
+        """One API request. Only a refused sign-in, which does nothing, is tried again."""
         token = self.token
         try:
             try:
-                return api("GET", f"/groups/{self.cfg['group_id']}/{path}", token)
+                return api(method, path, token)
             except Failure as e:
                 if "HTTP 401" not in str(e):
                     raise
             with self.lock:  # the sign-in expired; only one thread needs to renew it
                 if self.token == token:
                     self.token = access_token(self.cfg)
-            return api("GET", f"/groups/{self.cfg['group_id']}/{path}", self.token)
+            return api(method, path, self.token)
         except requests.RequestException as e:  # its own text is long and has the URL
             raise Failure(f"can't reach Google ({type(e).__name__})")
 
     def live(self):
         return self.get("realtimeMetrics?prettyPrint=false")
+
+    def speeds(self):
+        """The stored results of mesh speed tests; doesn't run any."""
+        return self.get("meshSpeedTestResults?maxResultCount=50&prettyPrint=false")
 
     def history(self, rng):
         size, span = self.HISTORY[rng]
@@ -745,10 +753,20 @@ def cmd_top(_):
         raise Failure("top needs a terminal")
     cfg = load()
     token = access_token(cfg)
-    points = {ap["id"]: point_name(ap) for ap in saved_group(cfg, token)["accessPoints"]}
+    aps = saved_group(cfg, token)["accessPoints"]
+    by_id = {ap["id"]: ap for ap in aps}
+    points = {i: point_name(ap) for i, ap in by_id.items()}
+    router = next((ap["id"] for ap in aps if is_main_router(ap)), None)
     source = UsageSource(cfg, token)
+    vendors = load_vendors()  # before the display starts, because it can print
+
+    def lookup(ips):
+        return {ip: (mac, vendor(mac, vendors)) for ip, mac in mac_addresses(ips).items()}
+
     try:
-        wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,))
+        wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,),
+                     router, lookup, source.speeds,
+                     lambda point: restart_point(by_id[point], source.call))
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 
@@ -819,7 +837,55 @@ def in_window(now, hour):
     return 0 <= (now.hour * 60 + now.minute - hour * 60) % 1440 < WINDOW_MINUTES
 
 
+def find_point(aps, name):
+    wanted = name.strip().casefold()
+    found = [ap for ap in aps if point_name(ap).casefold() == wanted]
+    if len(found) == 1:
+        return found[0]
+    names = ", ".join(sorted(point_name(ap) for ap in aps))
+    raise Failure(f"{'Several points are' if found else 'No point is'} called {name!r}. "
+                  f"The points are: {names}")
+
+
+def restart_point(ap, call):
+    """Restart one point and wait until it is back: a message about the result."""
+    name, ip = point_name(ap), ap.get("accessPointProperties", {}).get("ipAddress")
+
+    def uptime():
+        return point_status(ip).get("uptime") if ip else None
+
+    before = uptime()
+    # Sent exactly once: retrying after a timeout could restart the point twice.
+    sent = time.monotonic()
+    res = call("POST", f"/accesspoints/{ap['id']}/reboot?prettyPrint=false")
+    state = res.get("operation", {}).get("operationState")
+    if state in ("ERROR", "FAILED", "CANCELLED"):
+        raise Failure(f"Google did not restart {name} ({state})")
+    if before is None:
+        return (f"Google accepted the restart of {name}. This Mac can't read the point's "
+                "uptime, so can't confirm it.")
+
+    def restarted():
+        up = uptime()
+        return up is not None and up < time.monotonic() - sent + 5 and up < before
+
+    if not wait_for(restarted, 480):
+        raise Failure(f"no sign within 8 minutes that {name} restarted")
+    if is_main_router(ap) and not wait_for(online, 180):
+        raise Failure(f"{name} restarted, but the internet is not back")
+    return f"{name} restarted and is back after {time.monotonic() - sent:.0f} s."
+
+
 def cmd_reboot(args):
+    if args.point is not None:
+        cfg = load()
+        source = UsageSource(cfg, access_token(cfg))
+        ap = find_point(saved_group(cfg, source.token).get("accessPoints", []), args.point)
+        log(f"Restarting {point_name(ap)}."
+            + (" It is the main router, so the whole network goes offline."
+               if is_main_router(ap) else ""))
+        log(restart_point(ap, source.call))
+        return
     if args.scheduled_hour is not None and not in_window(datetime.now(), args.scheduled_hour):
         log("Skipped: the Mac was asleep at the scheduled time.")
         return
@@ -889,6 +955,8 @@ def main():
                  "uninstall"):
         sub.add_parser(name)
     sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
+    sub.choices["reboot"].add_argument("--point", metavar="NAME",
+                                       help="only restart this point, such as 'Living Room'")
     sub.choices["install"].add_argument("--hour", type=int, default=3, choices=range(24))
     part = sub.choices["speed"].add_mutually_exclusive_group()
     part.add_argument("--internet", action="store_true",

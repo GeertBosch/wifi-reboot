@@ -148,6 +148,47 @@ class Devices(unittest.TestCase):
                              for i, n in (("z", "Kettle"), ("y", "kettle"), ("x", "Amp"))]), BASE)
         self.assertEqual(names(idle), ["x", "y", "z"])
 
+    def test_sort_by_any_column(self):
+        def rated(word, score):
+            return {"speedRating": word.upper(), "speedText": word, "numericSpeedRating": score}
+
+        devices = [(station("a", "ap2", name="Mixer"), rated("Great", 100)),
+                   (station("b", "ap1", name="amp"), rated("Weak", 9)),
+                   (station("c", "ap2", name="Kettle"), rated("OK", 40)),
+                   (station("d", "ap1", name="Zither"), None),
+                   ({**station("e", "ap1", name="Lamp"), "connectionType": "WIRED"}, None),
+                   (station("f", "ap2", name="Drill"), rated("Weak", 21))]
+        response = live(*[(s, n, 0) for n, (s, _) in enumerate(devices)])
+        for entry, (_, speed_) in zip(response["stationMetrics"], devices):
+            entry["speed"] = speed_
+        state = new_state()
+        state.add_live(response, BASE)
+        gone = station("g", connected=False, name="Beacon")
+        state.set_history("1h", history([(60, 9, 9)], [(gone, [(60, 9, 0)])]), BASE)
+        orders = {"now": "fedcbga", "range": "gfedcba", "name": "bgfcead", "point": "edbfcag",
+                  "rating": "bfcaedg"}
+
+        def check(width, *wanted, key="s"):
+            for sort in wanted:
+                state.press(key)
+                heading = text(top.frame(state, width, 34, BASE)[1:2])
+                self.assertEqual("".join(names(state)), orders[sort], (width, sort))
+                self.assertRegex(heading, {"now": "now▾", "range": "1h▾"}.get(sort, sort + "▴"))
+                self.assertEqual(len(re.findall("[▾▴]", heading)), 1)
+
+        top.frame(state, 100, 34, BASE)
+        check(100, "range", "name", "point", "rating", "now")
+        check(100, "rating", "point", "name", "range", "now", key="S")
+        top.frame(state, 80, 34, BASE)  # no rating column
+        check(80, "range", "name", "point", "now")
+        top.frame(state, 60, 34, BASE)  # nor points
+        check(60, "range", "name", "now", "range")
+        state.press("left")  # live has no totals, but the choice is kept
+        self.assertEqual((state.sorted_by(), state.sort), ("now", "range"))
+        self.assertIn("now▾", text(top.frame(state, 100, 34, BASE)))
+        state.press("s")
+        self.assertEqual(state.sorted_by(), "name")
+
     def test_average_covers_only_the_last_30_seconds(self):
         self.state.add_live(live((self.a, 100, 0), (self.b, 0, 0)), BASE + 100)
         self.state.add_live(live((self.a, 100, 0)), BASE + 105)
@@ -157,7 +198,7 @@ class Devices(unittest.TestCase):
         self.state.add_live(live((self.b, 1, 1)), BASE + 5)
         rows = {r["id"]: r for r in self.state.rows()}
         self.assertEqual(sorted(rows), ["a", "b", "c"])
-        self.assertEqual((rows["a"]["point"], rows["a"]["link"]), ("offline", ""))
+        self.assertEqual((rows["a"]["point"], rows["a"]["rating"]), ("offline", ("", "")))
         self.state.press("left")
         self.assertEqual(names(self.state), ["b"])
 
@@ -209,16 +250,102 @@ class Devices(unittest.TestCase):
         self.assertTrue(self.state.press("q"))
 
 
+class Restarting(unittest.TestCase):
+    def setUp(self):
+        self.state = top.State(POINTS, name_of, link_of, "ap1")
+        self.state.add_live(live((station("a", "ap2"), 9, 0), (station("bb", "ap1"), 5, 0),
+                                 (station("ccc", "ap9"), 1, 0)), BASE)
+        gone = station("dddd", connected=False)
+        self.state.set_history("1h", history([(60, 9, 9)], [(gone, [(60, 9, 0)])]), BASE)
+        self.asked = []
+        self.state.restart = self.asked.append
+
+    def last(self, width=100, now=None):
+        [(line, style)] = top.frame(self.state, width, 34, now)[-1]
+        self.assertEqual(top.text_width(line), width)
+        return line, style
+
+    def test_only_y_restarts_the_point_of_the_device(self):
+        self.state.selected = "a"
+        for key in ("n", "esc", "enter", "r", "q", "down", " "):
+            self.state.press("r")
+            self.assertIn("Restart Greenhouse? Its 1 device disconnects.", self.last()[0])
+            self.assertEqual(self.last()[1], "sel")
+            self.assertFalse(self.state.press(key))
+            self.assertEqual((self.asked, self.state.confirm, self.state.selected), ([], None, "a"))
+        self.state.press("r")
+        moved = station("a", "ap1")  # roaming meanwhile doesn't change what was asked
+        self.state.add_live(live((moved, 9, 0)), BASE + 5)
+        self.state.press("y")
+        self.assertEqual(self.asked, ["ap2"])
+        self.assertIn("Restarting Greenhouse…", self.last()[0])
+        self.state.press("r")
+        self.state.press("y")
+        self.assertEqual(self.asked, ["ap2"])  # one at a time
+        self.state.restarted("Greenhouse restarted\nand is back")
+        self.assertIn("Greenhouse restarted and is back", self.last()[0])
+        self.assertIn("q quit", self.last(now=time.time() + 60)[0])
+
+    def test_nothing_to_restart(self):
+        for selected, reason in ((None, "Select a device"), ("dddd", "offline"),
+                                 ("ccc", "doesn't say")):
+            self.state.selected = selected
+            self.state.press("r")
+            self.assertIn(reason, self.last()[0])
+            self.state.press("y")
+        self.state.selected, self.state.restart = "a", None
+        self.state.press("r")
+        self.assertIn("not available", self.last()[0])
+        self.assertEqual(self.asked, [])
+
+    def test_r_is_text_in_a_filter(self):
+        for key in "/r":
+            self.state.press(key)
+        self.assertEqual((self.state.filter, self.state.confirm), ("r", None))
+
+    def test_question_fits_and_warns_about_the_router(self):
+        self.state.selected = "bb"
+        self.state.press("r")
+        for width in (40, 41, 50, 60, 76, 80, 100):
+            line, _ = self.last(width)
+            self.assertRegex(line, r"Restart Attic\?.*(offline|All).*(y/n|n no)")
+        self.state.points = {"ap1": NASTY * 3}
+        for width in (40, 80):
+            self.assertRegex(self.last(width)[0], r"offline!? .*y/n|n no")
+
+    def test_worker_reports_the_outcome(self):
+        def fail(error):
+            def restart(point):
+                raise error
+            return restart
+
+        for restart, wanted in ((lambda point: f"{point} is back", "ap2 is back"),
+                                (fail(OSError("no route")), "Restart failed: no route"),
+                                (fail(KeyError("x")), "Restart failed: internal error: KeyError")):
+            self.state.restarting = "ap2"
+            top.restart_worker(self.state, "ap2", restart, (OSError,))
+            self.assertIsNone(self.state.restarting)
+            self.assertTrue(self.state.notice[0].startswith(wanted), self.state.notice)
+
+
 class Drawing(unittest.TestCase):
     def test_scale_and_minimum_bar(self):
         for value, expected in ((0, 1), (1, 1), (1.2, 1.5), (7, 8), (81, 100), (450e6, 500e6),
                                 (173e6, 200e6), (0.3, 0.3)):
             self.assertAlmostEqual(top.nice(value), expected)
-        self.assertEqual(top.eighths(0, 100, 4), 0)
-        self.assertEqual(top.eighths(1, 10**12, 4), 1)
-        self.assertEqual(top.eighths(100, 100, 4), 32)
+        self.assertEqual(top.bar_height(0, 100, 32), 0)
+        self.assertEqual(top.bar_height(1, 10**12, 32), 1)
+        self.assertEqual(top.bar_height(100, 100, 32), 32)
         bars = top.histogram([0, 1, 10**9], 2, 1, 0, top.axis_amount, "down")
         self.assertEqual(bars[-1][1][0], " ▁█")
+
+    def test_two_bars_in_a_column(self):
+        bars = top.histogram([4, 3, 2, 1, 0, 1, 4], 2, 0.5, 0, top.axis_amount, "down")
+        self.assertEqual([line[1][0] for line in bars], ["▙  ▌", "█▙▗▌"])
+        for width in (76, 80, 100):  # the whole hour stays visible beside the details
+            self.assertGreaterEqual(2 * (width - 7 - top.AXIS - top.panel_width(width)), 60)
+        self.assertEqual([top.panel_width(w) for w in (75, 76, 80, 100, 106, 200)],
+                         [0, 28, 32, 40, 28, 40])
 
     def test_number_formats(self):
         self.assertEqual([top.rate(n) for n in (0, 999, 12_300, 2_700_000, 999_999)],
@@ -261,7 +388,7 @@ class Drawing(unittest.TestCase):
             failed.fail(rng, "Google API: GET returned HTTP 500: " + NASTY * 3)
             empty.fail(rng, "boom")
         states = [new_state(), empty, partial, failed, full_state()]
-        sizes = [(w, h) for w in (1, 2, 15, 39, 40, 41, 55, 66, 73, 74, 89, 90, 92, 200)
+        sizes = [(w, h) for w in (1, 2, 15, 39, 40, 41, 55, 66, 73, 75, 76, 80, 90, 100, 105, 106, 200)
                  for h in (1, 2, 9, 10, 11, 14, 17, 18, 20, 34, 60)]
         for n, state in enumerate(states):
             for rng in top.RANGES:
@@ -281,11 +408,12 @@ class Drawing(unittest.TestCase):
 
     def test_layout_gives_up_columns_and_charts_in_turn(self):
         state = full_state()
-        wide = text(top.frame(state, 92, 34, BASE))
-        self.assertIn("5 GHz", wide)
+        wide = text(top.frame(state, 100, 34, BASE))
+        self.assertIn(" rating ", wide)
         self.assertIn("busiest minute", wide)
         medium = text(top.frame(state, 80, 34, BASE))
-        self.assertNotIn("5 GHz", medium)
+        self.assertRegex(medium, r"↓ download .* total, max [\d.]+ MB +│")
+        self.assertNotIn(" rating ", medium)
         self.assertIn("Greenhouse", medium)
         self.assertNotIn("Greenhouse", text(top.frame(state, 60, 34, BASE)))
         self.assertEqual([top.split(h) for h in (34, 20, 19, 16, 15, 10)],
@@ -294,6 +422,79 @@ class Drawing(unittest.TestCase):
         self.assertNotIn("busiest", short)
         self.assertIn("[1h]", short)
         self.assertIn("window too small", text(top.frame(state, 39, 30, BASE)))
+
+    def test_device_details(self):
+        s = {**station("a", "ap2"), "wirelessCap": "CAP_VHT", "numberOfRxSpatialStream": 2,
+             "friendlyType": "Toaster", "dhcpHostname": "*****"}
+        response = live((s, 1, 1))
+        response["stationMetrics"][0]["speed"] = {
+            "speedRating": "WEAK", "speedText": "Weak", "numericSpeedRating": 21}
+        response["meshMetrics"] = [{"apId": "ap2", "speed": {
+            "speedRating": "GREAT", "speedText": "Great", "numericSpeedRating": 97}}, {}, None]
+        state = top.State(POINTS, name_of, link_of, "ap1")
+        state.add_live(response, BASE)
+        state.set_history("1h", history([(60, 5, 5)], [(s, [(60, 5, 5)])]), BASE)
+        self.assertRegex(text(top.frame(state, 100, 34, BASE)), r"Greenhouse +… +1 ")
+        state.set_speeds({}, BASE)
+        self.assertRegex(text(top.frame(state, 100, 34, BASE)), r"Greenhouse +untested +1 ")
+        state.set_speeds({"speedTestResults": [
+            {"clientApId": "ap2", "timestamp": stamp(BASE - 9000), "receiveSpeedBps": "7000000"},
+            {"clientApId": "ap2", "timestamp": stamp(BASE - 600), "receiveSpeedBps": "120367680"},
+            {"clientApId": "ap2", "timestamp": stamp(BASE - 60), "receiveSpeedBps": "-8"},
+            {"clientApId": "ap2"}, {}, None]}, BASE)
+        screen = text(top.frame(state, 100, 34, BASE))
+        self.assertRegex(screen, r"Attic +\(router\) +0 ")
+        self.assertRegex(screen, r"Greenhouse +120 Mbps +10 min +1 ")
+        self.assertRegex(screen, r"point +to router +tested +devices")
+        state.press("down")
+        for size in ((100, 34), (80, 34)):
+            screen = text(top.frame(state, *size, BASE))
+            for wanted in ("device +Weak 21", "IP +10.0.0.1", "MAC +looking up", "to router +120 Mbps · 10 min ago",
+                           "5 GHz · Wi-Fi 5", "streams +2 Rx", "type +Toaster"):
+                self.assertRegex(screen, wanted)
+            joined = "Weak 21 · 5 GHz · Wi-Fi 5" in screen
+            self.assertEqual((joined, "link " in screen), (size[0] == 100, size[0] == 80))
+        self.assertNotIn("hostname", screen)  # masked by Google
+        self.assertNotIn("to router", text(top.frame(state, 75, 34, BASE)))
+        state.set_macs(state.unknown_macs(0), {"10.0.0.1": ("00:11:22:33:44:55", "Acme")}, 0)
+        self.assertRegex(text(top.frame(state, 80, 34, BASE)), "MAC +00:11:22:33:44:55 +│")
+        state.add_live({}, BASE + 5)  # offline, but with usage in this hour
+        self.assertRegex(text(top.frame(state, 100, 34, BASE)), "status +offline")
+
+    def test_list_shows_the_weakest_connection(self):
+        def rated(word, score):
+            return {"speedRating": word.upper(), "speedText": word, "numericSpeedRating": score}
+
+        wire = {"connectionType": "WIRED"}
+        cases = ((station("a"), rated("Weak", 9), ("Weak 9", "weak")),
+                 (station("b", "ap2"), rated("Great", 100), ("OK 48", "ok")),
+                 (station("c", "ap2"), rated("Weak", 0), ("Weak", "weak")),
+                 (station("d", "ap2"), rated("OK", 50), ("OK 48", "ok")),
+                 ({**station("e", "ap2"), **wire}, None, ("OK 48", "ok")),
+                 ({**station("f"), **wire}, None, ("wired", "")),
+                 (station("g", "ap2"), None, ("", "")))
+        response = live(*[(s, 1, 1) for s, _, _ in cases])
+        for entry, (_, speed_, _) in zip(response["stationMetrics"], cases):
+            entry["speed"] = speed_
+        response["meshMetrics"] = [{"apId": "ap2", "speed": rated("OK", 48)}]
+        state = new_state()
+        state.add_live(response, BASE)
+        self.assertEqual({r["id"]: r["rating"] for r in state.rows()},
+                         {s["id"]: wanted for s, _, wanted in cases})
+        line = next(x for x in top.frame(state, 100, 34, BASE) if "toaster-a" in text([x]))
+        self.assertIn(("Weak 9    ", "weak"), line)
+
+    def test_mac_lookups(self):
+        state = new_state()
+        state.add_live(live((station("a"), 1, 1), (station("bb"), 1, 1)), BASE)
+        pairs = state.unknown_macs(5)
+        self.assertEqual(pairs, [("a", "10.0.0.1"), ("bb", "10.0.0.2")])
+        state.set_macs(pairs, {"10.0.0.1": ("00:11:22:33:44:55", "")}, 5)
+        self.assertEqual(state.unknown_macs(6), [])
+        self.assertEqual(state.unknown_macs(5 + top.LOOKUP_RETRY), pairs[1:])
+        moved = {**station("a"), "ipAddress": "10.0.0.9"}
+        state.add_live(live((moved, 1, 1)), BASE + 5)
+        self.assertEqual(state.unknown_macs(7), [("a", "10.0.0.9")])
 
     def test_status_and_errors(self):
         state = new_state()
@@ -359,7 +560,7 @@ if sys.argv[2] == "block":
     fetch_live = lambda: time.sleep(60)
 before = attrs()
 wifi_top.run(fetch_live, fetch_history, {"p": "Attic"}, lambda s: "kettle \\U0001F3AE",
-             lambda s: "wired", (OSError,))
+             lambda s: "wired", (OSError,), restart=lambda point: "QUUX")
 print("RESTORED" if attrs() == before else "CHANGED", flush=True)
 """
 
@@ -440,6 +641,10 @@ class InATerminal(unittest.TestCase):
         t.expect("busiestminute")
         t.send(b"\x1bOB")
         t.expect("kettle🎮·perminute")
+        t.send(b"r")
+        t.expect("RestartAttic?")
+        t.send(b"y")
+        t.expect("QUUX")
         t.send(b"/")
         t.expect("filter:")
         t.send(b"zzz")

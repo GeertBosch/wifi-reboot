@@ -26,11 +26,11 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot speed` | Measure the speed of the internet connection and of the mesh (about 2 minutes); `--internet` or `--mesh` tests only that part |
 | `./wifi-reboot top` | Show internet usage per device, full screen: live and over the last hour, day or month |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
-| `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation |
+| `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation; `--point "Living Room"` restarts only that point |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
 | `./wifi-reboot uninstall` | Remove the nightly job |
 
-`reboot` waits until the network has restarted and is back online. Commands exit with status 1 on failure.
+`reboot` waits until the network or point has restarted and is back online. Restarting the main router's point takes the whole network offline too. To confirm that a single point restarted, the Mac must be on the same network. Commands exit with status 1 on failure.
 
 ## Testing the points
 
@@ -56,16 +56,32 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 ## Watching usage
 
-`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row. It only reads. Rates are in bits per second, totals in bytes.
+`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you restart a point with `r`. Rates are in bits per second, totals in bytes.
+
+In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Devices wired to the main router have no rating and show `wired`.
 
 | Key | What it does |
 | --- | --- |
 | `↑` `↓` | Select a device or the internet connection |
 | `←` `→` | Change the range: live, 1h, 24h or 30d |
-| `s` | Sort by current rate or by the range's total |
+| `s` `S` | Sort by the next or previous column: name, point, rating, current rate or the range's total |
 | `/` | Filter by device name, point or IP address |
+| `r` | Restart the point the selected device is on, after you confirm with `y` |
 | `?` | Help |
 | `q` | Quit |
+
+In a window of at least 76 columns and 16 lines, the details are next to the histograms:
+
+- **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
+- **For the internet connection**: every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online.
+
+The speeds to the main router come from the last `./wifi-reboot speed --mesh`. `top` never runs a test itself, but shows new results within about a minute.
+
+Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network.
+
+Where the histograms are too narrow for one bar per column, they fit two, with coarser heights. A window of about 110 columns avoids that.
+
+Sorting by rating puts the weakest connection first. Sorting by rate or total adds download and upload. Columns that aren't on screen, because the window is narrow or the range is live, are skipped.
 
 What Google's figures do and don't show:
 

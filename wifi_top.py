@@ -19,20 +19,35 @@ RANGES = ("live", "1h", "24h", "30d")
 BUCKET = {"1h": 60, "24h": 3600, "30d": 86400}  # seconds
 SPAN = {"1h": 3600, "24h": 86400, "30d": 30 * 86400}
 PER = {"1h": "minute", "24h": "hour", "30d": "day"}
-INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600}  # seconds between fetches
+INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600, "speeds": 60}  # seconds between fetches
+SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to right
 MAX_SAMPLES = 720
 SORT_SECONDS = 30
 MIN_WIDTH, MIN_HEIGHT = 40, 10
 BLOCKS = " ▁▂▃▄▅▆▇█"
-KEYS = "↑↓ select  ←→ range  s sort  / find  ? help  q quit"
-SHORT_KEYS = "↑↓ ←→ s /  ? help  q quit"
+QUARTERS = (" ▗▐", "▖▄▟", "▌▙█")  # by the height of the left and the right half, 0 to 2
+BARS = {"live": 60, "1h": 60, "24h": 24, "30d": 30}  # bars that should fit in a chart
+AXIS = 11  # columns left of the bars
+PANEL_MIN, PANEL_MAX = 28, 40  # width of the details beside the charts
+LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
+WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
+        "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
+RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> style, worst first
+KEYS = ("↑↓ select  ←→ range  s sort  / find  r restart point  ? help  q quit",
+        "↑↓ select  ←→ range  s sort  / find  ? help  q quit",
+        "↑↓ ←→ s / r  ? help  q quit")  # the first that fits
+NOTICE_SECONDS = 30  # how long the result of a restart stays on screen
 HELP = (
     "↑ ↓ or k j       select      PgUp PgDn Home End",
     "← →              change range: live, 1h, 24h, 30d",
-    "s                sort by current rate or by range total (▾)",
+    "s S              sort by the next or previous column, marked ▾ or ▴",
     "/                filter by name, point or IP; Enter keeps, Esc clears",
+    "r                restart the point of the selected device; asks first",
     "?                close this help",
     "q or Ctrl-C      quit",
+    "",
+    "Sorting by rating puts the weakest connection first. Sorting by rate or total adds "
+    "download and upload.",
     "",
     "Rates are bits per second (k = 1,000, M = 1,000,000). Totals are bytes, decimal.",
     "",
@@ -44,6 +59,10 @@ HELP = (
     "• 24h and 30d may disagree: Google counts each separately, and can split a device that "
     "is listed twice differently.",
     "• Live starts empty: it holds what was seen since the program started.",
+    "• Ratings are Google's own. On a point other than the main router they seem to be "
+    "capped by a value that is the same for all points, whatever their speed.",
+    "• The speed to the router is from the last 'wifi-reboot speed --mesh'.",
+    "• MAC addresses come from pinging the devices, so this Mac must be on the same network.",
 )
 
 
@@ -165,9 +184,9 @@ def nice(value):
             return k * e
 
 
-def eighths(value, top, rows):
-    """Height of a bar in eighths of a row; anything above zero shows."""
-    return min(rows * 8, max(1, round(value / top * rows * 8))) if value > 0 else 0
+def bar_height(value, top, steps):
+    """Height of a bar in steps; anything above zero shows."""
+    return min(steps, max(1, round(value / top * steps))) if value > 0 else 0
 
 
 # Responses
@@ -205,6 +224,55 @@ def parse_live(response, now):
             stations[station["id"]] = station
             rates[station["id"]] = speeds(entry.get("traffic"))
     return {"t": now, "net": speeds(response.get("groupTraffic")), "dev": rates}, stations
+
+
+def rating(record):
+    """(text, style) for Google's rating of a connection; None if it gives none."""
+    speed = record.get("speed")
+    if not isinstance(speed, dict):
+        return None
+    word = str(speed.get("speedRating") or "")
+    text = clean(speed.get("speedText") or word.capitalize())
+    score = number(speed, "numericSpeedRating")
+    if score:
+        text = f"{text} {score}".strip()
+    return (text, RATINGS.get(word, "")) if text else None
+
+
+def rank(rated):
+    """Sorts ratings from worst to best."""
+    text, style = rated
+    order = list(RATINGS.values())
+    score = text.rpartition(" ")[2]
+    return (order.index(style) if style in order else len(order),
+            int(score) if score.isdecimal() else 0)
+
+
+def parse_quality(response):
+    """The ratings by station id, and those of the points' own connections by point id."""
+    devices, mesh = {}, {}
+    for entry in dicts(response.get("stationMetrics")):
+        station, found = station_of(entry), rating(entry)
+        if station and found:
+            devices[station["id"]] = found
+    for entry in dicts(response.get("meshMetrics")):
+        found = rating(entry)
+        if found and isinstance(entry.get("apId"), str):
+            mesh[entry["apId"]] = found
+    return devices, mesh
+
+
+def parse_speeds(response):
+    """{point id: (bits per second, when)} from the newest valid mesh speed tests."""
+    if not isinstance(response, dict):
+        raise ValueError("unexpected response")
+    out = {}
+    for r in dicts(response.get("speedTestResults")):
+        point, t = r.get("clientApId"), timestamp(r.get("timestamp"))
+        bps = number(r, "receiveSpeedBps")  # 0 for an aborted test, stored as negative
+        if isinstance(point, str) and t and bps and t > out.get(point, (0, 0))[1]:
+            out[point] = (bps, t)
+    return out
 
 
 def timestamp(text):
@@ -253,16 +321,22 @@ def total(values):
 # State
 
 class State:
-    def __init__(self, points, name, link):
+    def __init__(self, points, name, link, router=None):
         self.points, self.name, self.link = points, name, link
+        self.router = router  # id of the main router
         self.lock = threading.RLock()
         self.samples = deque(maxlen=MAX_SAMPLES)
         self.live_stations = {}
+        self.quality, self.mesh = {}, {}  # ratings by station and by point id
+        self.speeds = None  # mesh speed tests by point id, once loaded
+        self.macs = {}  # (station id, IP) -> (MAC, vendor), ("", "") if not found
+        self.looked_up = {}  # (station id, IP) -> when
         self.history = {}
         self.updated = {}  # range -> time of the last successful fetch
         self.errors = {}  # range -> message, until a fetch succeeds
         self.range = "1h"
         self.sort = "now"
+        self.sortable = SORTS  # the columns on screen
         self.selected = None  # station id; None is the Internet row
         self.scroll = 0
         self.page = 10
@@ -270,14 +344,38 @@ class State:
         self.typing = False
         self.help = False
         self.help_top = 0
+        self.restart = None  # function that starts restarting a point, given its id
+        self.confirm = None  # id of the point that r asks about
+        self.restarting = None  # id of the point being restarted
+        self.notice = ("", 0)  # text, and when it goes away
 
     def add_live(self, response, now):
         sample, stations = parse_live(response, now)
+        quality, mesh = parse_quality(response)
         with self.lock:
+            self.quality, self.mesh = quality, mesh
             self.samples.append(sample)
             self.live_stations = stations
             self.updated["live"] = now
             self.errors.pop("live", None)
+
+    def set_speeds(self, response, now):
+        speeds = parse_speeds(response)
+        with self.lock:
+            self.speeds = speeds
+            self.updated["speeds"] = now
+            self.errors.pop("speeds", None)
+
+    def to_router(self, point, now):
+        """(speed, age) of a point's last mesh speed test, as text."""
+        if point == self.router:
+            return "(router)", ""
+        if self.speeds is None:
+            return "…", ""
+        if point not in self.speeds:
+            return "untested", ""
+        bps, t = self.speeds[point]
+        return f"{bps / 1e6:.0f} Mbps", age(now - t)
 
     def set_history(self, rng, response, now):
         parsed = parse_history(response, SPAN[rng])
@@ -285,6 +383,21 @@ class State:
             self.history[rng] = parsed
             self.updated[rng] = now
             self.errors.pop(rng, None)
+
+    def unknown_macs(self, now):
+        """The (station id, IP) pairs of online devices to look up."""
+        with self.lock:
+            pairs = [(i, s.get("ipAddress")) for i, s in self.live_stations.items()
+                     if s.get("connected") and isinstance(s.get("ipAddress"), str)]
+            return [p for p in pairs if not self.macs.get(p, ("",))[0]
+                    and now - self.looked_up.get(p, -math.inf) >= LOOKUP_RETRY]
+
+    def set_macs(self, pairs, found, now):
+        """Store a lookup's {IP: (MAC, vendor)}."""
+        with self.lock:
+            for pair in pairs:
+                self.looked_up[pair] = now
+                self.macs[pair] = found.get(pair[1], ("", ""))
 
     def fail(self, rng, message):
         with self.lock:
@@ -315,11 +428,30 @@ class State:
                 sums[i] = sums.get(i, 0) + down + up
         return {i: v / len(window) for i, v in sums.items()}
 
+    def rating(self, station):
+        """(text, style) of the weakest connection between a device and the main router."""
+        own = self.quality.get(station["id"])
+        mesh = self.mesh.get(station.get("apId"))
+        if not own:
+            if station.get("connectionType") != "WIRED":
+                return "", ""  # the point's rating alone could look too good
+            return mesh or ("wired", "")
+        return min(own, mesh, key=rank) if mesh else own
+
     def label(self, func, station):
         try:
             return clean(func(station))
         except Exception:
             return "?"
+
+    def sorts(self):
+        """The columns that can be sorted by at the moment."""
+        return [s for s in SORTS if s == "now" or s in self.sortable
+                and not (s == "range" and self.range == "live")]
+
+    def sorted_by(self):
+        """The chosen column, or the current rate while that column isn't shown."""
+        return self.sort if self.sort in self.sorts() else "now"
 
     def rows(self):
         """The devices to list, sorted and filtered."""
@@ -334,18 +466,26 @@ class State:
                 continue
             point = self.points.get(s.get("apId"), "?") if online else "offline"
             row = {"id": i, "name": self.label(self.name, s), "point": clean(point),
-                   "link": self.label(self.link, s) if online else "", "online": online,
+                   "rating": self.rating(s) if online else ("", ""), "online": online,
                    "now": latest.get(i, (0, 0)), "total": used, "recent": recent.get(i, 0)}
             searched = (row["name"], row["point"] if online else "", str(s.get("ipAddress", "")))
             if not wanted or any(wanted in text.casefold() for text in searched):
                 rows.append(row)
-        by_total = self.sort == "range" and self.range != "live"
+        by = self.sorted_by()
 
         def key(row):
             first, second = row["recent"], sum(row["total"])
-            if by_total:
+            if by == "range":
                 first, second = second, first
-            return -first, -second, row["name"].casefold(), row["id"]
+            name = row["name"].casefold()
+            column = ()
+            if by == "name":
+                column = (name,)
+            elif by == "point":
+                column = (not row["online"], row["point"].casefold())
+            elif by == "rating":  # weakest first; then wired, then those without any
+                column = (not row["rating"][0], *rank(row["rating"]))
+            return *column, -first, -second, name, row["id"]
 
         return sorted(rows, key=key)
 
@@ -361,6 +501,9 @@ class State:
     def press(self, key):
         """Apply a key; True means quit."""
         with self.lock:
+            if self.confirm:
+                self.press_confirm(key)
+                return False
             if self.help:
                 return self.press_help(key)
             if self.typing and self.press_typing(key):
@@ -375,15 +518,52 @@ class State:
                 at = RANGES.index(self.range) + (1 if key == "right" else -1)
                 self.range = RANGES[max(0, min(len(RANGES) - 1, at))]
                 self.resolve(self.rows())
-            elif key == "s":
-                self.sort = "range" if self.sort == "now" else "now"
+            elif key in ("s", "S"):
+                sorts = self.sorts()
+                at = sorts.index(self.sorted_by()) + (1 if key == "s" else -1)
+                self.sort = sorts[at % len(sorts)]
             elif key == "/":
                 self.typing = True
+            elif key == "r":
+                self.ask_restart()
             elif key == "?":
                 self.help, self.help_top = True, 0
             elif key == "esc":
                 self.filter = ""
             return key == "q"
+
+    def tell(self, text, now=None):
+        with self.lock:
+            now = time.time() if now is None else now
+            self.notice = (" ".join(clean(text).split()), now + NOTICE_SECONDS)
+
+    def ask_restart(self):
+        """Handle r: ask whether to restart the point of the selected device."""
+        station, online = self.stations().get(self.selected, (None, False))
+        if not self.restart:
+            self.tell("Restarting points is not available")
+        elif self.restarting:
+            self.tell(f"Still restarting {clean(self.points[self.restarting])}")
+        elif not station:
+            self.tell("Select a device first, to restart its point")
+        elif not online:
+            self.tell("This device is offline, so it is on no point")
+        elif station.get("apId") not in self.points:
+            self.tell("Google doesn't say which point this device is on")
+        else:
+            self.confirm = station["apId"]
+
+    def press_confirm(self, key):
+        """Only y restarts; every other key cancels and does nothing else."""
+        point, self.confirm = self.confirm, None
+        if key in ("y", "Y"):
+            self.restarting, self.notice = point, ("", 0)
+            self.restart(point)
+
+    def restarted(self, message):
+        with self.lock:
+            self.restarting = None
+            self.tell(message)
 
     def press_help(self, key):
         if key in ("?", "esc", "enter"):
@@ -430,11 +610,11 @@ def rule(width, left, right, title="", note=""):
 def columns(width, rng):
     """Column widths by name; 0 means the column is left out."""
     inner = width - 4
-    c = {"point": 16 if width >= 74 else 0, "link": 9 if width >= 90 else 0, "now": 8,
+    c = {"point": 16 if width >= 74 else 0, "rating": 10 if width >= 90 else 0, "now": 8,
          "total": 10, "spare": 2}
 
     def name_width():
-        return inner - 2 - c["point"] - c["link"] - 2 * c["now"] - 2 * c["total"] - c["spare"]
+        return inner - 2 - c["point"] - c["rating"] - 2 * c["now"] - 2 * c["total"] - c["spare"]
 
     if name_width() < 12:
         c.update(now=7, total=8, spare=0)
@@ -446,14 +626,17 @@ def columns(width, rng):
     return c
 
 
-def table_row(c, marker, name, point, link, cells, style=""):
-    """One line of the table; cells are the ↓ now, ↑ now, ↓ total and ↑ total texts."""
+def table_row(c, marker, name, point, rated, cells, style=""):
+    """One line of the table.
+
+    rated is a (text, style); cells are the ↓ now, ↑ now, ↓ total and ↑ total texts.
+    """
     head = marker + pad(name, c["name"] - 1) + " "
     if c["point"]:
         head += pad(point, c["point"] - 1) + " "
-    if c["link"]:
-        head += pad(link, c["link"])
     out = [(head, style)]
+    if c["rating"]:
+        out.append((pad(rated[0], c["rating"]), style or rated[1]))
     for n, text in enumerate(cells):
         size = c["now" if n < 2 else "total"]
         if size:
@@ -467,7 +650,9 @@ def age(seconds):
     seconds = max(0, int(seconds))
     if seconds < 120:
         return f"{seconds} s"
-    return f"{seconds // 60} min" if seconds < 7200 else f"{seconds // 3600} h"
+    if seconds < 7200:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h" if seconds < 172800 else f"{seconds // 86400} d"
 
 
 def header(state, width, now):
@@ -500,21 +685,28 @@ def axis(stamps, bucket, step, available, live):
     every = max(1, len(stamps) // 4, math.ceil((size + 2) / step))
     line = [" "] * available
     for n in range(0, len(stamps), every):
-        at = n * step
+        at = int(n * step)
         if at + size <= available:
             # A timestamp marks the end of its bucket; label where it starts.
             start = stamps[n] - (0 if live else bucket)
             line[at:at + size] = time.strftime(form, time.localtime(start))
-    return " " * 11 + "".join(line).rstrip()
+    return " " * AXIS + "".join(line).rstrip()
 
 
 def histogram(values, rows, step, gap, form, style):
+    """Bars of step columns each, gap of them blank; a step of 0.5 puts two in a column."""
     top = nice(max(values, default=0))
-    heights = [eighths(v, top, rows) for v in values]
+    parts = 2 if step == 0.5 else 8  # steps per row
+    heights = [bar_height(v, top, rows * parts) for v in values]
+    if parts == 2 and len(heights) % 2:
+        heights.append(0)
     out = []
     for r in range(rows - 1, -1, -1):
-        bars = "".join(BLOCKS[max(0, min(8, h - r * 8))] * (step - gap) + " " * gap
-                       for h in heights)
+        here = [max(0, min(parts, h - r * parts)) for h in heights]
+        if parts == 2:
+            bars = "".join(QUARTERS[a][b] for a, b in zip(here[::2], here[1::2]))
+        else:
+            bars = "".join(BLOCKS[h] * (step - gap) + " " * gap for h in here)
         half = rows >= 4 and rows % 2 == 0 and r == rows // 2 - 1
         label = form(top) if r == rows - 1 else form(top / 2) if half else ""
         out.append([(f"{label:>9} ┤", ""), (bars, style)])
@@ -537,24 +729,128 @@ def chart(state, rows_high, inner):
         stamps = history["times"]
         values = (history["dev"].get(chosen, [(0, 0)] * len(stamps)) if chosen
                   else history["wan"])
-    available = max(1, inner - 11)
-    step = 1 if live else max(1, min(9, available // max(1, len(stamps))))
+    available = max(1, inner - AXIS)
+    if available < BARS[state.range]:
+        step = 0.5
+    else:
+        step = 1 if live else max(1, min(9, available // max(1, len(stamps))))
     gap = 1 if step > 1 else 0
-    shown = max(1, available // step)
+    shown = max(1, int(available / step))
     out = []
     for n, (title, style) in enumerate((("↓ download", "down"), ("↑ upload", "up"))):
         series = [v[n] for v in values]
         if live:
             text = (f"now {rate(series[-1])}, peak {rate(max(series))} bit/s")
         else:
-            text = (f"{amount(sum(series)) if sum(series) else '0 B'} total, busiest "
-                    f"{PER[state.range]} {amount(max(series, default=0))}")
+            most = amount(max(series, default=0))
+            whole = f"{amount(sum(series)) if sum(series) else '0 B'} total"
+            text = f"{whole}, busiest {PER[state.range]} {most}"
+            if len(text) > inner - AXIS:  # rather than cut a number short
+                text = f"{whole}, max {most}"
         out.append([(f"{title:<11}", style), (text, "")])
         out += histogram(series[-shown:], rows_high, step, gap,
                          axis_rate if live else axis_amount, style)
     bucket = BUCKET.get(state.range, 0)
     out.append([(axis(stamps[-shown:], bucket, step, available, live), "")])
     return out
+
+
+def panel_width(width):
+    """Width of the details beside the charts; 0 if there is no room for them."""
+    room = width - 4 - 3 - AXIS  # what the bars and the panel share
+    if room - PANEL_MIN >= BARS["1h"]:
+        return min(PANEL_MAX, room - BARS["1h"])
+    panel = min(PANEL_MAX, room - BARS["1h"] // 2)  # with two bars in a column
+    return panel if panel >= PANEL_MIN else 0
+
+
+def last_seen(station):
+    t = timestamp(station.get("lastSeen"))
+    if t is None or t < 365 * 86400:  # Google sends 1970 when it has no record
+        return ""
+    return time.strftime("%b %d %H:%M", time.localtime(t))
+
+
+def device_details(state, station, online, width, now):
+    """Lines about a device, most important first; what Google doesn't tell is left out."""
+    def known(key):
+        return clean(station.get(key) or "")
+
+    ip = known("ipAddress")
+    pair = (station["id"], station.get("ipAddress"))
+    mac, vendor = state.macs.get(pair, ("", ""))
+    if not mac and online and ip:
+        mac = "not found" if pair in state.macs else "looking up…"
+    point = station.get("apId")
+    cap = known("wirelessCap")
+    link = state.label(state.link, station) if online else ""
+    wifi = WIFI.get(cap, cap.removeprefix("CAP_"))
+    link = " · ".join(t for t in (link, wifi) if t)
+    rated, style = state.quality.get(station["id"], ("", "")) if online else ("", "")
+    device = [(rated, style)] if rated else []
+    if online and link and width == PANEL_MAX:
+        device.append((f" · {link}" if rated else link, ""))
+        link = ""
+    point_name = clean(state.points.get(point, "?")) if online else ""
+    speed, tested = state.to_router(point, now) if online and point != state.router else ("", "")
+    if tested:
+        speed += f" · {tested} ago"
+    streams = number(station, "numberOfRxSpatialStream")
+    fields = [("status", [("" if online else "offline", "")]),
+              ("last seen", [("" if online else last_seen(station), "")]),
+              ("device", device),
+              ("link", [(link, "")]),
+              ("point", [(point_name, "")]),
+              ("to router", [(speed, "")]),
+              ("IP", [(ip, "")]),
+              ("MAC", [(mac, "")]),
+              ("vendor", [(clean(vendor) or known("curatedOuiName"), "")]),
+              ("streams", [(f"{streams} Rx" if streams else "", "")]),
+              ("type", [(known("friendlyType") or known("unfilteredFriendlyType"), "")]),
+              ("hostname", [(known("dhcpHostname").strip("*"), "")])]
+    return [[(f"{name:<10}", "dim"), *value] for name, value in fields
+            if any(text for text, _ in value)]
+
+
+def point_details(state, width, height, now):
+    """The points, with the speed of their connection to the router and their devices."""
+    aged = 8 if width == PANEL_MAX else 0  # width of the column with the age of the speed
+    name = width - 18 - aged
+    out = [[(pad("point", name) + " to router" + pad("tested", aged, True) + " devices", "dim")]]
+    counts = {}
+    for s in state.live_stations.values():
+        if s.get("connected"):
+            counts[s.get("apId")] = counts.get(s.get("apId"), 0) + 1
+    order = sorted(state.points, key=lambda i: (i != state.router, state.points[i].casefold()))
+    for i in order:
+        speed, tested = state.to_router(i, now)
+        count = str(counts.get(i, 0))
+        if not state.samples:
+            count = "…"
+        out.append([(pad(clean(state.points[i]), name) + " " + pad(speed, 9, True)
+                     + pad(tested, aged, True) + f"{count:>8}", "")])
+    if len(out) > height:
+        out[height - 1:] = [[(f"and {len(out) - height + 1} more", "dim")]]
+    return out
+
+
+def details(state, width, height, now):
+    """What the panel shows for the selection: exactly height lines."""
+    if state.selected is None:
+        lines = point_details(state, width, height, now)
+    else:
+        station, online = state.stations().get(state.selected, (None, False))
+        lines = device_details(state, station, online, width, now) if station else []
+    return (lines + [[]] * height)[:height]
+
+
+def join(line, column, mark):
+    """A rule with a junction at a column, unless text is there."""
+    [(text, style)] = line
+    before = cut(text, column)
+    if text_width(before) == column and text[len(before)] == "─":
+        text = before + mark + text[len(before) + 1:]
+    return [(text, style)]
 
 
 def split(height):
@@ -567,9 +863,37 @@ def split(height):
     return height - 5, 0
 
 
-def footer(state, width):
+def question(state, room):
+    """What r asks, in the longest form that fits."""
+    point = state.confirm
+    name = clean(state.points[point])
+    count = sum(1 for s in state.live_stations.values()
+                if s.get("connected") and s.get("apId") == point)
+    effect = f" Its {count} devices disconnect." if count != 1 else " Its 1 device disconnects."
+    if point == state.router:
+        effect = " The whole network goes offline."
+    keys = "  y yes  n no"
+    for text in (f"Restart {name}?{effect}{keys}",
+                 f"Restart {name}?{' All go offline.' if point == state.router else ''}{keys}"):
+        if text_width(text) <= room:
+            return text
+    ending = f"?{' All offline!' if point == state.router else ''} y/n"
+    return "Restart " + pad(name, max(1, room - 8 - len(ending))).rstrip() + ending
+
+
+def footer(state, width, now):
+    room = width - 6
+    if state.confirm:
+        return question(state, room)
+    if not state.typing:
+        text, until = state.notice
+        if now >= until or not text:
+            text = (f"Restarting {clean(state.points[state.restarting])}…"
+                    if state.restarting else "")
+        if text:
+            return text if text_width(text) <= room else pad(text, room)
     if not (state.typing or state.filter):
-        return KEYS if len(KEYS) <= width - 6 else SHORT_KEYS
+        return next((k for k in KEYS if len(k) <= room), KEYS[-1])
     hint = "Enter keep  Esc clear" if state.typing else "Esc clears"
     typed = clean(state.filter) + ("▏" if state.typing else "")
     room = width - 4 - 2 - len("filter: ")
@@ -577,6 +901,11 @@ def footer(state, width):
         typed = typed[1:]
     text = f"filter: {typed}"
     return f"{text}  {hint}" if text_width(f"{text}  {hint}") <= width - 6 else text
+
+
+def last_line(state, width, now):
+    [(text, _)] = rule(width, "└", "┘", footer(state, width, now))
+    return [(text, "sel" if state.confirm else "")]
 
 
 def help_frame(state, width, height):
@@ -608,6 +937,8 @@ def frame(state, width, height, now=None):
 def main_frame(state, width, height, now):
     rng, live = state.range, state.range == "live"
     loaded = state.loaded()
+    c = columns(width, rng)
+    state.sortable = [s for s in SORTS if c.get(s, 1)]  # the range's column has another name
     rows = state.rows()
     at = state.resolve(rows)
     visible, chart_rows = split(height)
@@ -617,14 +948,17 @@ def main_frame(state, width, height, now):
     else:
         state.scroll = max(at - visible, min(state.scroll, at - 1))
     state.scroll = max(0, min(state.scroll, len(rows) - visible))
-    c = columns(width, rng)
 
-    mark = "range" if state.sort == "range" and not live else "now"
+    mark = state.sorted_by()
     titles = ["↓ now", "↑ now" + ("▾" if mark == "now" else ""),
               "" if live else f"↓ {rng}",
               "" if live else f"↑ {rng}" + ("▾" if mark == "range" else "")]
     unit = "rates in bit/s" if c["name"] > 15 else "bit/s"
-    heading = table_row(c, "  ", unit, "", "", titles, "bold")
+    if mark == "name":
+        unit = next((t for t in (f"name▴ · {unit}", "name▴ · bit/s")
+                     if len(t) < c["name"]), "name▴")
+    heading = table_row(c, "  ", unit, "point" + ("▴" if mark == "point" else ""),
+                        ("rating" + ("▴" if mark == "rating" else ""), ""), titles, "bold")
 
     net = state.samples[-1]["net"] if state.samples else None
     cells = [rate(net[0]), rate(net[1])] if net else ["…", "…"]
@@ -634,7 +968,7 @@ def main_frame(state, width, height, now):
     else:
         cells += [amount(n) for n in total(history["wan"])] if history else ["…", "…"]
     up = "online" if net and "live" not in state.errors else ""
-    internet = table_row(c, "▶ " if at == 0 else "  ", "Internet", up, "", cells,
+    internet = table_row(c, "▶ " if at == 0 else "  ", "Internet", up, ("", ""), cells,
                          "sel" if at == 0 else "")
 
     first = state.scroll
@@ -654,7 +988,7 @@ def main_frame(state, width, height, now):
             [amount(v) for v in row["total"]] if history else ["…", "…"])
         style = "sel" if n == at else "" if row["online"] else "dim"
         out.append(boxed(table_row(c, "▶ " if n == at else "  ", row["name"], row["point"],
-                                   row["link"], cells, style), width))
+                                   row["rating"], cells, style), width))
     empty = "no device matches" if state.filter else "no devices"
     if not loaded:
         empty = state.errors.get(rng, "loading…")
@@ -667,9 +1001,22 @@ def main_frame(state, width, height, now):
         note = f" {tabs} "
         # The name gives way before the period and the range tabs do.
         room = width - 4 - len(note) - len(per) - 5
-        out.append(rule(width, "├", "┤", f"{cut(chosen, max(1, room))} · {per}", tabs))
-        out += [boxed(line, width) for line in chart(state, chart_rows, width - 4)]
-    out.append(rule(width, "└", "┘", footer(state, width)))
+        top = rule(width, "├", "┤", f"{cut(chosen, max(1, room))} · {per}", tabs)
+        bottom = last_line(state, width, now)
+        panel = panel_width(width)
+        if panel:
+            left = width - 4 - panel - 3
+            column = left + 3  # of the line between the charts and the details
+            charts = chart(state, chart_rows, left)
+            out.append(join(top, column, "┬"))
+            out += [boxed([*fit(a, left), (" │ ", ""), *fit(b, panel)], width)
+                    for a, b in zip(charts, details(state, panel, len(charts), now))]
+            out.append(join(bottom, column, "┴"))
+        else:
+            out += [top, *(boxed(line, width) for line in chart(state, chart_rows, width - 4)),
+                    bottom]
+    else:
+        out.append(last_line(state, width, now))
     return out
 
 
@@ -682,6 +1029,8 @@ def worker(state, rng, fetch, errors, stop):
         try:
             if rng == "live":
                 state.add_live(fetch(), time.time())
+            elif rng == "speeds":
+                state.set_speeds(fetch(), time.time())
             else:
                 state.set_history(rng, fetch(rng), time.time())
         except Exception as e:
@@ -695,16 +1044,41 @@ def worker(state, rng, fetch, errors, stop):
         stop.wait(delay)
 
 
+def mac_worker(state, lookup, stop):
+    """Find the MAC addresses of devices as they come online."""
+    while not stop.wait(1):
+        pairs = state.unknown_macs(time.monotonic())
+        if pairs:
+            try:
+                found = lookup([ip for _, ip in pairs])
+            except Exception:  # not essential; they show as not found until the next try
+                found = {}
+            state.set_macs(pairs, found, time.monotonic())
+
+
+def restart_worker(state, point, restart, errors):
+    """Restart a point and show how that went; restart returns a message."""
+    try:
+        message = restart(point)
+    except Exception as e:
+        message = (f"Restart failed: {e}" if isinstance(e, errors)
+                   else f"Restart failed: internal error: {type(e).__name__}: {e}")
+    state.restarted(message)
+
+
 def styles():
     out = {"": 0, "bold": curses.A_BOLD, "sel": curses.A_REVERSE, "dim": curses.A_DIM,
-           "down": 0, "up": 0}
+           "down": 0, "up": 0, "great": 0, "ok": 0, "weak": curses.A_BOLD}
     if "NO_COLOR" not in os.environ:
         try:
             curses.use_default_colors()
             for n, (style, color) in enumerate((("down", curses.COLOR_CYAN),
-                                                ("up", curses.COLOR_MAGENTA)), 1):
+                                                ("up", curses.COLOR_MAGENTA),
+                                                ("great", curses.COLOR_GREEN),
+                                                ("ok", curses.COLOR_YELLOW),
+                                                ("weak", curses.COLOR_RED)), 1):
                 curses.init_pair(n, color, -1)
-                out[style] = curses.color_pair(n)
+                out[style] |= curses.color_pair(n)
         except curses.error:
             pass  # a terminal without color
     return out
@@ -772,20 +1146,32 @@ def avoid_repeat():
         os.environ["TERM"] = "xterm-256color"
 
 
-def run(fetch_live, fetch_history, points, name, link, errors):
-    """Show the display until q or Ctrl-C. Fetches happen on background threads."""
+def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
+        fetch_speeds=None, restart=None):
+    """Show the display until q or Ctrl-C. Fetches happen on background threads.
+
+    lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
+    the given id, waits until it is back and returns a message.
+    """
     try:
         locale.setlocale(locale.LC_ALL, "")
     except locale.Error:
         pass
     os.environ.setdefault("ESCDELAY", "25")
     avoid_repeat()
-    state = State(points, name, link)
+    state = State(points, name, link, router)
+    if restart:
+        state.restart = lambda point: threading.Thread(
+            target=restart_worker, args=(state, point, restart, errors), daemon=True).start()
     stop = threading.Event()
-    for rng in RANGES:
-        fetch = fetch_live if rng == "live" else fetch_history
+    fetches = {rng: fetch_live if rng == "live" else fetch_history for rng in RANGES}
+    if fetch_speeds:
+        fetches["speeds"] = fetch_speeds
+    for rng, fetch in fetches.items():
         threading.Thread(target=worker, args=(state, rng, fetch, errors, stop),
                          daemon=True).start()
+    if lookup:
+        threading.Thread(target=mac_worker, args=(state, lookup, stop), daemon=True).start()
     try:
         curses.wrapper(interact, state)
     except KeyboardInterrupt:
