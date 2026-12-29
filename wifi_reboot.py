@@ -14,6 +14,8 @@
              Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
   reboot     restart the whole network now; --point NAME to restart one point
+  pause      cut off a device's internet access until you unpause it: pause NAME
+  unpause    give a paused device its internet access back: unpause NAME
   install    run every night at 03:00 (launchd); --hour to change
   uninstall  remove the nightly job
 
@@ -102,7 +104,7 @@ def access_token(cfg):
 def api(method, path, token, body=None):
     r = requests.request(method, API + path, timeout=30,
                          headers={"Authorization": f"Bearer {token}"},
-                         json=(body or {}) if method == "POST" else None)
+                         json=(body or {}) if method in ("POST", "PUT") else None)
     if r.status_code != 200:
         raise Failure(f"Google API: {method} returned HTTP {r.status_code}: {r.text[:300]}")
     return r.json()
@@ -742,21 +744,24 @@ class UsageSource:
     def get(self, path):
         return self.call("GET", f"/groups/{self.cfg['group_id']}/{path}")
 
-    def call(self, method, path):
+    def call(self, method, path, *body):
         """One API request. Only a refused sign-in, which does nothing, is tried again."""
         token = self.token
         try:
             try:
-                return api(method, path, token)
+                return api(method, path, token, *body)
             except Failure as e:
                 if "HTTP 401" not in str(e):
                     raise
             with self.lock:  # the sign-in expired; only one thread needs to renew it
                 if self.token == token:
                     self.token = access_token(self.cfg)
-            return api(method, path, self.token)
+            return api(method, path, self.token, *body)
         except requests.RequestException as e:  # its own text is long and has the URL
             raise Failure(f"can't reach Google ({type(e).__name__})")
+
+    def stations(self):
+        return {s["id"]: s for s in self.get("stations?prettyPrint=false").get("stations", [])}
 
     def live(self):
         return self.get("realtimeMetrics?prettyPrint=false")
@@ -792,7 +797,8 @@ def cmd_top(_):
     try:
         wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,),
                      router, lookup, source.speeds,
-                     lambda point: restart_point(by_id[point], source.call))
+                     lambda point: restart_point(by_id[point], source.call),
+                     lambda i, pause: pause_station(i, pause, source), is_this_mac)
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 
@@ -943,6 +949,72 @@ def cmd_reboot(args):
     log(f"Confirmed: restarted and online after {time.monotonic() - sent:.0f} s.")
 
 
+def find_station(found, name):
+    """The device with a name, as top and monitor show it, or an IP address."""
+    wanted = name.strip().casefold()
+    named = [s for s in found.values() if station_name(s).strip().casefold() == wanted]
+    matches = [s for s in found.values() if wanted and s.get("ipAddress") == wanted] or named
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        places = ", ".join(sorted(s.get("ipAddress") or "offline" for s in matches))
+        raise Failure(f"Several devices are called {name!r}: {places}. Use an IP address instead.")
+    near = sorted({station_name(s) for s in found.values()
+                   if wanted and wanted in station_name(s).casefold()})
+    raise Failure(f"No device is called {name!r}. "
+                  + (f"Similar names: {', '.join(near)}" if near
+                     else "To list the online devices, run: wifi-reboot monitor --once"))
+
+
+def is_this_mac(station):
+    out = subprocess.run(["/sbin/ifconfig"], capture_output=True, text=True).stdout
+    mine = set(re.findall(r"^\s+inet (\S+)", out, re.M))
+    return not mine.isdisjoint([station.get("ipAddress"), *(station.get("ipAddresses") or [])])
+
+
+def pause_station(i, pause, source):
+    """Pause or unpause a device and wait until Google shows it: a message about the result."""
+    station = source.stations().get(i)
+    if not station:
+        raise Failure("this device is no longer in Google's list")
+    name, online = station_name(station), station.get("connected")
+    if pause and is_this_mac(station):
+        raise Failure(wifi_top.NOT_SELF)  # it might then be unable to unpause itself
+    now = wifi_top.paused(station, time.time())
+    if online and bool(now) == pause:
+        return f"{name} is already {now}." if pause else f"{name} is not paused."
+    res = source.call("PUT", f"/groups/{source.cfg['group_id']}/stationBlocking?prettyPrint=false",
+                      {"blocked": pause, "stationId": i})
+    word = "paused" if pause else "unpaused"
+    state = res.get("operation", {}).get("operationState")
+    if state in ("ERROR", "FAILED", "CANCELLED"):
+        raise Failure(f"{name} is not {word}: Google reports {state}")
+    if not online:  # Google then only says that it is offline
+        return f"Google accepted it, but can't confirm that {name} is {word} while it is offline."
+
+    def changed():
+        try:
+            new = source.stations().get(i, {})
+        except Failure:  # the change itself was accepted, so just look again
+            return False
+        return bool(new.get("connected")) and bool(wifi_top.paused(new, 0)) == pause
+
+    if not wait_for(changed, 30, every=1):
+        raise Failure(f"Google accepted it, but doesn't show {name} as {word} after 30 seconds."
+                      + ("" if pause else " A schedule in Google Home may still pause it."))
+    return f"{name} is {word}."
+
+
+def cmd_pause(args, pause=True):
+    cfg = load()
+    source = UsageSource(cfg, access_token(cfg))
+    print(pause_station(find_station(source.stations(), args.name)["id"], pause, source))
+
+
+def cmd_unpause(args):
+    cmd_pause(args, pause=False)
+
+
 def launchctl(*args):
     return subprocess.run(["launchctl", *args], capture_output=True, text=True)
 
@@ -977,9 +1049,12 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("setup", "check", "ping", "speed", "top", "monitor", "reboot", "install",
-                 "uninstall"):
+    for name in ("setup", "check", "ping", "speed", "top", "monitor", "reboot", "pause",
+                 "unpause", "install", "uninstall"):
         sub.add_parser(name)
+    for name in ("pause", "unpause"):
+        sub.choices[name].add_argument("name", metavar="NAME",
+                                       help="the device's name or IP address")
     sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
     sub.choices["reboot"].add_argument("--point", metavar="NAME",
                                        help="only restart this point, such as 'Living Room'")

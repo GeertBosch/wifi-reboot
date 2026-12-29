@@ -27,10 +27,20 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot top` | Show internet usage per device, full screen: live and over the last hour, day or month |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation; `--point "Living Room"` restarts only that point |
+| `./wifi-reboot pause NAME` | Cut off a device's internet access until you unpause it |
+| `./wifi-reboot unpause NAME` | Give a paused device its internet access back |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
 | `./wifi-reboot uninstall` | Remove the nightly job |
 
 `reboot` waits until the network or point has restarted and is back online. Restarting the main router's point takes the whole network offline too. To confirm that a single point restarted, the Mac must be on the same network. Commands exit with status 1 on failure.
+
+## Pausing devices
+
+`pause` and `unpause` take a device's name as `top` and `monitor` show it, such as `pause "Living Room TV"`, or its IP address. If several devices share the name, the command lists their addresses and changes nothing. It waits until Google shows the change, usually a second or so.
+
+- A pause started here has no end time: it lasts until you unpause the device, here or in Google Home.
+- Unpausing also ends a pause that was started in Google Home. Whether it can override a scheduled pause is untested.
+- You can't pause the Mac you run this on, because it could then not unpause itself.
 
 ## Pinging the points
 
@@ -56,11 +66,11 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 ## Watching usage
 
-`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you restart a point with `r`. Rates are in bits per second, totals in bytes.
+`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you pause a device with `p` or restart a point with `r`. Rates are in bits per second, totals in bytes.
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Devices wired to the main router have no rating and show `wired`.
 
-A device whose internet access is paused in Google Home shows `paused` instead of its download rate. Select it to see until when.
+A device whose internet access is paused, here or in Google Home, shows `paused` instead of its download rate. Select it to see until when, if the pause has an end.
 
 | Key | What it does |
 | --- | --- |
@@ -68,6 +78,7 @@ A device whose internet access is paused in Google Home shows `paused` instead o
 | `←` `→` | Change the range: live, 1h, 24h or 30d |
 | `s` `S` | Sort by the next or previous column: name, point, rating, current rate or the range's total |
 | `/` | Filter by device name, point or IP address |
+| `p` | Pause the selected device, or unpause it, after you confirm with `y` |
 | `r` | Restart the point the selected device is on, after you confirm with `y` |
 | `?` | Help |
 | `q` | Quit |

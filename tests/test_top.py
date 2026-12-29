@@ -309,7 +309,9 @@ class Restarting(unittest.TestCase):
         for width in (40, 41, 50, 60, 76, 80, 100):
             line, _ = self.last(width)
             self.assertRegex(line, r"Restart Attic\?.*(offline|All).*(y/n|n no)")
+        self.state.press("n")
         self.state.points = {"ap1": NASTY * 3}
+        self.state.press("r")
         for width in (40, 80):
             self.assertRegex(self.last(width)[0], r"offline!? .*y/n|n no")
 
@@ -326,6 +328,90 @@ class Restarting(unittest.TestCase):
             top.restart_worker(self.state, "ap2", restart, (OSError,))
             self.assertIsNone(self.state.restarting)
             self.assertTrue(self.state.notice[0].startswith(wanted), self.state.notice)
+
+
+class Pausing(unittest.TestCase):
+    last = Restarting.last
+
+    def setUp(self):
+        self.state = top.State(POINTS, name_of, link_of, "ap1")
+        held = {**station("bb"), "status": {"type": "STATION_MANUAL_PAUSE"}}
+        self.state.add_live(live((station("a"), 9, 0), (held, 0, 0)), BASE)
+        gone = station("dddd", connected=False)
+        self.state.set_history("1h", history([(60, 9, 9)], [(gone, [(60, 9, 0)])]), BASE)
+        self.asked = []
+        self.state.pause = lambda i, on: self.asked.append((i, on))
+
+    def test_only_y_pauses(self):
+        self.state.selected = "a"
+        for key in ("n", "esc", "enter", "p", "q", "down", " "):
+            self.state.press("p")
+            self.assertIn("Pause toaster-a? No internet until you unpause it.", self.last()[0])
+            self.assertFalse(self.state.press(key))
+            self.assertEqual((self.asked, self.state.confirm), ([], None))
+        self.state.press("p")
+        self.state.add_live(live(), BASE + 5)  # the device leaves meanwhile
+        self.last()
+        self.state.press("y")
+        self.assertEqual(self.asked, [("a", True)])
+        self.assertIn("Pausing toaster-a…", self.last()[0])
+        self.state.press("p")
+        self.assertIn("Still busy: Pausing toaster-a", self.last()[0])
+        self.state.pause_ended("toaster-a is paused.")
+        self.assertIn("toaster-a is paused.", self.last()[0])
+        self.assertIn("q quit", self.last(now=time.time() + 60)[0])
+
+    def test_a_paused_device_is_unpaused(self):
+        self.state.selected = "bb"
+        self.state.press("p")
+        self.assertRegex(self.last()[0], r"Unpause toaster-bb\?  y yes")
+        self.state.press("y")
+        self.assertEqual(self.asked, [("bb", False)])
+
+    def test_nothing_to_pause(self):
+        for selected, reason in ((None, "Select a device"), ("dddd", "offline")):
+            self.state.selected = selected
+            self.state.press("p")
+            self.assertIn(reason, self.last()[0])
+            self.state.press("y")
+        self.state.selected, self.state.pause = "a", None
+        self.state.press("p")
+        self.assertIn("not available", self.last()[0])
+        self.assertEqual(self.asked, [])
+
+    def test_this_mac_is_refused_without_asking(self):
+        self.state.is_self = lambda s: True
+        self.state.selected = "a"
+        self.state.press("p")
+        self.assertIsNone(self.state.confirm)
+        self.assertIn(top.NOT_SELF, self.last(80)[0])
+        self.state.press("y")
+        self.assertEqual(self.asked, [])
+        self.assertLessEqual(len(f"2026-12-29 16:38:39 FAILED: {top.NOT_SELF}"), 80)
+        self.state.selected = "bb"  # already paused, so p unpauses it
+        self.state.press("p")
+        self.assertEqual(self.state.confirm[0], "unpause")
+
+    def test_question_fits(self):
+        for name in ("tv", NASTY * 3):
+            for i in ("a", "bb"):
+                self.state.name = lambda s: name
+                self.state.selected = i
+                self.state.press("p")
+                for width in (40, 41, 60, 80, 100):
+                    self.assertRegex(self.last(width)[0], r"ause .*\?.*(y/n|n no)")
+                self.state.press("n")
+
+    def test_worker_reports_the_outcome(self):
+        def refuse(i, on):
+            raise OSError("no route")
+
+        for on, pause, wanted in ((True, lambda i, on: f"{i} {on}", "a True"),
+                                  (True, refuse, "Pause failed: no route"),
+                                  (False, refuse, "Unpause failed: no route")):
+            self.state.pausing = "Pausing a"
+            top.pause_worker(self.state, "a", on, pause, (OSError,))
+            self.assertEqual((self.state.pausing, self.state.notice[0]), ("", wanted))
 
 
 class Drawing(unittest.TestCase):
@@ -588,7 +674,7 @@ if sys.argv[2] == "block":
     fetch_live = lambda: time.sleep(60)
 before = attrs()
 wifi_top.run(fetch_live, fetch_history, {"p": "Attic"}, lambda s: "kettle \\U0001F3AE",
-             lambda s: "wired", (OSError,), restart=lambda point: "QUUX")
+             lambda s: "wired", (OSError,), restart=lambda point: "QUUX", pause=lambda i, on: "ZYGOTE")
 print("RESTORED" if attrs() == before else "CHANGED", flush=True)
 """
 
@@ -673,6 +759,10 @@ class InATerminal(unittest.TestCase):
         t.expect("RestartAttic?")
         t.send(b"y")
         t.expect("QUUX")
+        t.send(b"p")
+        t.expect("Pausekettle")
+        t.send(b"y")
+        t.expect("ZYGOTE")
         t.send(b"/")
         t.expect("filter:")
         t.send(b"zzz")

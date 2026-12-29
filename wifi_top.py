@@ -33,15 +33,17 @@ LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
 WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
 RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> style, worst first
-KEYS = ("↑↓ select  ←→ range  s sort  / find  r restart point  ? help  q quit",
+KEYS = ("↑↓ select  ←→ range  s sort  / find  p pause  r restart  ? help  q quit",
         "↑↓ select  ←→ range  s sort  / find  ? help  q quit",
-        "↑↓ ←→ s / r  ? help  q quit")  # the first that fits
-NOTICE_SECONDS = 30  # how long the result of a restart stays on screen
+        "↑↓ ←→ s / p r  ? help  q quit")  # the first that fits
+NOT_SELF = "Can't pause this Mac from here; use Google Home"
+NOTICE_SECONDS = 30  # how long the result of a restart or pause stays on screen
 HELP = (
     "↑ ↓ or k j       select      PgUp PgDn Home End",
     "← →              change range: live, 1h, 24h, 30d",
     "s S              sort by the next or previous column, marked ▾ or ▴",
     "/                filter by name, point or IP; Enter keeps, Esc clears",
+    "p                pause or unpause the internet access of the device; asks first",
     "r                restart the point of the selected device; asks first",
     "?                close this help",
     "q or Ctrl-C      quit",
@@ -49,7 +51,8 @@ HELP = (
     "Sorting by rating puts the weakest connection first. Sorting by rate or total adds "
     "download and upload.",
     "",
-    "Instead of a rate, paused marks a device whose internet access is paused in Google Home.",
+    "Instead of a rate, paused marks a device whose internet access is paused, here or in "
+    "Google Home. A pause started here lasts until you unpause the device.",
     "",
     "Rates are bits per second (k = 1,000, M = 1,000,000). Totals are bytes, decimal.",
     "",
@@ -359,8 +362,11 @@ class State:
         self.help = False
         self.help_top = 0
         self.restart = None  # function that starts restarting a point, given its id
-        self.confirm = None  # id of the point that r asks about
+        self.pause = None  # function that starts (un)pausing: station id, True to pause
+        self.is_self = lambda station: False  # is it the computer this runs on?
+        self.confirm = None  # what y does: "restart", "pause" or "unpause", id, name
         self.restarting = None  # id of the point being restarted
+        self.pausing = ""  # what is being done, such as "Pausing toaster"
         self.notice = ("", 0)  # text, and when it goes away
 
     def add_live(self, response, now):
@@ -539,6 +545,8 @@ class State:
                 self.sort = sorts[at % len(sorts)]
             elif key == "/":
                 self.typing = True
+            elif key == "p":
+                self.ask_pause()
             elif key == "r":
                 self.ask_restart()
             elif key == "?":
@@ -566,14 +574,42 @@ class State:
         elif station.get("apId") not in self.points:
             self.tell("Google doesn't say which point this device is on")
         else:
-            self.confirm = station["apId"]
+            self.confirm = "restart", station["apId"], clean(self.points[station["apId"]])
+
+    def ask_pause(self):
+        """Handle p: ask whether to pause the selected device, or to unpause it."""
+        station, online = self.stations().get(self.selected, (None, False))
+        if not self.pause:
+            self.tell("Pausing devices is not available")
+        elif self.pausing:
+            self.tell(f"Still busy: {self.pausing}")
+        elif not station:
+            self.tell("Select a device first, to pause it")
+        elif not online:
+            self.tell("This device is offline")
+        elif not paused(station, 0) and self.is_self(station):
+            self.tell(NOT_SELF)
+        else:
+            self.confirm = ("unpause" if paused(station, 0) else "pause", station["id"],
+                            self.label(self.name, station))
 
     def press_confirm(self, key):
-        """Only y restarts; every other key cancels and does nothing else."""
-        point, self.confirm = self.confirm, None
-        if key in ("y", "Y"):
-            self.restarting, self.notice = point, ("", 0)
-            self.restart(point)
+        """Only y goes ahead; every other key cancels and does nothing else."""
+        (action, i, name), self.confirm = self.confirm, None
+        if key not in ("y", "Y"):
+            return
+        self.notice = ("", 0)
+        if action == "restart":
+            self.restarting = i
+            self.restart(i)
+        else:
+            self.pausing = f"{'Pausing' if action == 'pause' else 'Unpausing'} {name}"
+            self.pause(i, action == "pause")
+
+    def pause_ended(self, message):
+        with self.lock:
+            self.pausing = ""
+            self.tell(message)
 
     def restarted(self, message):
         with self.lock:
@@ -880,9 +916,15 @@ def split(height):
 
 
 def question(state, room):
-    """What r asks, in the longest form that fits."""
-    point = state.confirm
-    name = clean(state.points[point])
+    """What r or p asks, in the longest form that fits."""
+    action, point, name = state.confirm
+    if action != "restart":
+        effect = " No internet until you unpause it." if action == "pause" else ""
+        start, keys = f"{action.capitalize()} ", "  y yes  n no"
+        for ending in (f"?{effect}{keys}", f"?{keys}"):
+            if text_width(start + name + ending) <= room:
+                return start + name + ending
+        return start + pad(name, room - len(start) - 5) + "? y/n"
     count = sum(1 for s in state.live_stations.values()
                 if s.get("connected") and s.get("apId") == point)
     effect = f" Its {count} devices disconnect." if count != 1 else " Its 1 device disconnects."
@@ -904,7 +946,8 @@ def footer(state, width, now):
     if not state.typing:
         text, until = state.notice
         if now >= until or not text:
-            text = (f"Restarting {clean(state.points[state.restarting])}…"
+            text = (f"{state.pausing}…" if state.pausing
+                    else f"Restarting {clean(state.points[state.restarting])}…"
                     if state.restarting else "")
         if text:
             return text if text_width(text) <= room else pad(text, room)
@@ -1074,14 +1117,23 @@ def mac_worker(state, lookup, stop):
             state.set_macs(pairs, found, time.monotonic())
 
 
-def restart_worker(state, point, restart, errors):
-    """Restart a point and show how that went; restart returns a message."""
+def outcome(what, action, errors):
+    """Do something that returns a message: that message, or why it failed."""
     try:
-        message = restart(point)
+        return action()
     except Exception as e:
-        message = (f"Restart failed: {e}" if isinstance(e, errors)
-                   else f"Restart failed: internal error: {type(e).__name__}: {e}")
-    state.restarted(message)
+        return (f"{what} failed: {e}" if isinstance(e, errors)
+                else f"{what} failed: internal error: {type(e).__name__}: {e}")
+
+
+def restart_worker(state, point, restart, errors):
+    """Restart a point and show how that went."""
+    state.restarted(outcome("Restart", lambda: restart(point), errors))
+
+
+def pause_worker(state, station, on, pause, errors):
+    """Pause or unpause a device and show how that went."""
+    state.pause_ended(outcome("Pause" if on else "Unpause", lambda: pause(station, on), errors))
 
 
 def styles():
@@ -1165,11 +1217,13 @@ def avoid_repeat():
 
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
-        fetch_speeds=None, restart=None):
+        fetch_speeds=None, restart=None, pause=None, is_self=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
-    the given id, waits until it is back and returns a message.
+    the given id, waits until it is back and returns a message. pause does the same for
+    pausing a device, given its id and True, or unpausing it, given False.
+    is_self tells whether a station is this computer, which can't be paused.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1181,6 +1235,11 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     if restart:
         state.restart = lambda point: threading.Thread(
             target=restart_worker, args=(state, point, restart, errors), daemon=True).start()
+    if is_self:
+        state.is_self = is_self
+    if pause:
+        state.pause = lambda station, on: threading.Thread(
+            target=pause_worker, args=(state, station, on, pause, errors), daemon=True).start()
     stop = threading.Event()
     fetches = {rng: fetch_live if rng == "live" else fetch_history for rng in RANGES}
     if fetch_speeds:
