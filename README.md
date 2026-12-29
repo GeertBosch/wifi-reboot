@@ -60,6 +60,8 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Devices wired to the main router have no rating and show `wired`.
 
+A device whose internet access is paused in Google Home shows `paused` instead of its download rate. Select it to see until when.
+
 | Key | What it does |
 | --- | --- |
 | `↑` `↓` | Select a device or the internet connection |

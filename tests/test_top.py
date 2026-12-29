@@ -484,6 +484,34 @@ class Drawing(unittest.TestCase):
         line = next(x for x in top.frame(state, 100, 34, BASE) if "toaster-a" in text([x]))
         self.assertIn(("Weak 9    ", "weak"), line)
 
+    def test_paused_devices(self):
+        def pausing(end, kind="STATION_MANUAL_PAUSE"):
+            return {"type": kind, "text": "Paused", **({"endTime": end} if end else {})}
+
+        until = time.strftime("%H:%M", time.localtime(BASE + 1800))
+        later = time.strftime("%b %d %H:%M", time.localtime(BASE + 3 * 86400))
+        for status, wanted in (
+                (pausing(stamp(BASE + 1800)), f"paused until {until}"),
+                (pausing(stamp(BASE + 3 * 86400)), f"paused until {later}"),
+                (pausing(None), "paused"), (pausing("1970-01-01T00:00:00Z"), "paused"),
+                (pausing("x", "STATION_SCHEDULED_PAUSE"), "paused"),
+                ({"type": "STATION_OFFLINE"}, ""), ({}, ""), (None, ""), ("PAUSE", "")):
+            self.assertEqual(top.paused({"status": status}, BASE), wanted)
+
+        state = new_state()
+        state.add_live(live(({**station("a"), "status": pausing(stamp(BASE + 1800))}, 0, 0),
+                            (station("bb"), 0, 0)), BASE)
+        state.range = "live"
+        for width in (40, 60, 80, 100):
+            lines = top.frame(state, width, 34, BASE)
+            marked = [text([x]) for x in lines if "paused" in text([x])]
+            self.assertEqual(len(marked), 1, width)
+            self.assertIn("toaster-a", marked[0])
+        self.assertTrue(any(t.strip() == "paused" and style == "ok"
+                            for line in lines for t, style in line))
+        state.press("down")
+        self.assertRegex(text(top.frame(state, 80, 34, BASE)), f"status +paused until {until}")
+
     def test_mac_lookups(self):
         state = new_state()
         state.add_live(live((station("a"), 1, 1), (station("bb"), 1, 1)), BASE)

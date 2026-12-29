@@ -49,6 +49,8 @@ HELP = (
     "Sorting by rating puts the weakest connection first. Sorting by rate or total adds "
     "download and upload.",
     "",
+    "Instead of a rate, paused marks a device whose internet access is paused in Google Home.",
+    "",
     "Rates are bits per second (k = 1,000, M = 1,000,000). Totals are bytes, decimal.",
     "",
     "Data notes:",
@@ -283,6 +285,18 @@ def timestamp(text):
     return int(parsed.replace(tzinfo=timezone.utc).timestamp())
 
 
+def paused(station, now):
+    """"paused", with the end if Google gives one; empty if the device isn't paused."""
+    status = station.get("status")
+    if not isinstance(status, dict) or "PAUSE" not in str(status.get("type")):
+        return ""
+    end = timestamp(status.get("endTime"))
+    if end is None or end < now:
+        return "paused"
+    form = "%H:%M" if end - now < 86400 else "%b %d %H:%M"
+    return "paused until " + time.strftime(form, time.localtime(end))
+
+
 def by_time(records):
     """{end of bucket: (bytes down, bytes up)}"""
     out = {}
@@ -467,6 +481,7 @@ class State:
             point = self.points.get(s.get("apId"), "?") if online else "offline"
             row = {"id": i, "name": self.label(self.name, s), "point": clean(point),
                    "rating": self.rating(s) if online else ("", ""), "online": online,
+                   "paused": online and bool(paused(s, 0)),
                    "now": latest.get(i, (0, 0)), "total": used, "recent": recent.get(i, 0)}
             searched = (row["name"], row["point"] if online else "", str(s.get("ipAddress", "")))
             if not wanted or any(wanted in text.casefold() for text in searched):
@@ -630,6 +645,7 @@ def table_row(c, marker, name, point, rated, cells, style=""):
     """One line of the table.
 
     rated is a (text, style); cells are the ↓ now, ↑ now, ↓ total and ↑ total texts.
+    "paused" as a cell stands out.
     """
     head = marker + pad(name, c["name"] - 1) + " "
     if c["point"]:
@@ -640,7 +656,7 @@ def table_row(c, marker, name, point, rated, cells, style=""):
     for n, text in enumerate(cells):
         size = c["now" if n < 2 else "total"]
         if size:
-            color = style or ("down" if n % 2 == 0 else "up")
+            color = style or ("ok" if text == "paused" else "down" if n % 2 == 0 else "up")
             out.append((pad(text, size, right=True), color))
     out.append((" " * c["spare"], style))
     return out
@@ -796,7 +812,7 @@ def device_details(state, station, online, width, now):
     if tested:
         speed += f" · {tested} ago"
     streams = number(station, "numberOfRxSpatialStream")
-    fields = [("status", [("" if online else "offline", "")]),
+    fields = [("status", [(paused(station, now), "ok") if online else ("offline", "")]),
               ("last seen", [("" if online else last_seen(station), "")]),
               ("device", device),
               ("link", [(link, "")]),
@@ -984,6 +1000,8 @@ def main_frame(state, width, height, now):
 
     for n, row in enumerate(shown, first + 1):
         cells = [rate(row["now"][0]), rate(row["now"][1])] if net else ["…", "…"]
+        if row["paused"]:
+            cells[0] = "paused"
         cells += ["", ""] if live else (
             [amount(v) for v in row["total"]] if history else ["…", "…"])
         style = "sel" if n == at else "" if row["online"] else "dim"
