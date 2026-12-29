@@ -8,6 +8,8 @@
   speed      measure the speed of the internet connection and between the main
              router and each point, with Google's own tests (~2 min);
              --internet or --mesh to run only that part
+  top        show internet usage per device, live and over the last hour, day or
+             month, full screen; q to quit
   monitor    list the devices online, then log joins, leaves and moves until
              Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
@@ -20,6 +22,7 @@ github.com/djtimca/googlewifi-api (both MIT), and from the endpoint notes in
 github.com/spkon/ha_google_wifi.
 """
 import argparse
+import curses
 import getpass
 import json
 import os
@@ -33,11 +36,13 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import gpsoauth
 import requests
+
+import wifi_top
 
 HERE = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".config/wifi-reboot/config.json"
@@ -696,6 +701,58 @@ def station_changes(old, new, before, history, points, vendors):
     return sorted(out)
 
 
+class UsageSource:
+    """Google's usage figures, for threads that run longer than a sign-in lasts."""
+
+    # Range: (seconds per record, seconds to ask for). Google offers no other record
+    # sizes. Minute records arrive over 10 minutes late, so ask for more than an hour;
+    # the display keeps the newest hour.
+    HISTORY = {"1h": (60, 5400), "24h": (3600, 86400), "30d": (86400, 30 * 86400)}
+
+    def __init__(self, cfg, token):
+        self.cfg, self.token = cfg, token
+        self.lock = threading.Lock()
+
+    def get(self, path):
+        token = self.token
+        try:
+            try:
+                return api("GET", f"/groups/{self.cfg['group_id']}/{path}", token)
+            except Failure as e:
+                if "HTTP 401" not in str(e):
+                    raise
+            with self.lock:  # the sign-in expired; only one thread needs to renew it
+                if self.token == token:
+                    self.token = access_token(self.cfg)
+            return api("GET", f"/groups/{self.cfg['group_id']}/{path}", self.token)
+        except requests.RequestException as e:  # its own text is long and has the URL
+            raise Failure(f"can't reach Google ({type(e).__name__})")
+
+    def live(self):
+        return self.get("realtimeMetrics?prettyPrint=false")
+
+    def history(self, rng):
+        size, span = self.HISTORY[rng]
+        end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        start = end - timedelta(seconds=span)
+        return self.get(f"historicalUsage?dateRange.startTimestamp={start:%Y-%m-%dT%H:%M:%SZ}"
+                        f"&dateRange.endTimestamp={end:%Y-%m-%dT%H:%M:%SZ}"
+                        f"&granularity={size}&prettyPrint=false")
+
+
+def cmd_top(_):
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Failure("top needs a terminal")
+    cfg = load()
+    token = access_token(cfg)
+    points = {ap["id"]: point_name(ap) for ap in saved_group(cfg, token)["accessPoints"]}
+    source = UsageSource(cfg, token)
+    try:
+        wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,))
+    except curses.error as e:
+        raise Failure(f"this terminal can't show top ({e})")
+
+
 def cmd_monitor(args):
     cfg = load()
     token = access_token(cfg)
@@ -828,7 +885,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("setup", "check", "test", "speed", "monitor", "reboot", "install", "uninstall"):
+    for name in ("setup", "check", "test", "speed", "top", "monitor", "reboot", "install",
+                 "uninstall"):
         sub.add_parser(name)
     sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
     sub.choices["install"].add_argument("--hour", type=int, default=3, choices=range(24))

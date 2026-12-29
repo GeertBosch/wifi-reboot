@@ -24,6 +24,7 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot check` | Test the sign-in, list the points and show router uptime; restarts nothing |
 | `./wifi-reboot test` | Ping each point and show latency, packet loss, uptime and hardware (about 10 seconds) |
 | `./wifi-reboot speed` | Measure the speed of the internet connection and of the mesh (about 2 minutes); `--internet` or `--mesh` tests only that part |
+| `./wifi-reboot top` | Show internet usage per device, full screen: live and over the last hour, day or month |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
@@ -52,6 +53,28 @@ Notes below the table warn about things that can make the times look worse than 
 Other traffic lowers the results, so run it more than once before drawing conclusions. If one test fails, the others still run, and the command exits with status 1.
 
 Before each mesh test, `speed` puts the main router in speed test mode (`localSpeedTest` in Google's API). Without that step, points abort the test.
+
+## Watching usage
+
+`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row. It only reads. Rates are in bits per second, totals in bytes.
+
+| Key | What it does |
+| --- | --- |
+| `↑` `↓` | Select a device or the internet connection |
+| `←` `→` | Change the range: live, 1h, 24h or 30d |
+| `s` | Sort by current rate or by the range's total |
+| `/` | Filter by device name, point or IP address |
+| `?` | Help |
+| `q` | Quit |
+
+What Google's figures do and don't show:
+
+- **Internet traffic only**: the history leaves out transfers between devices at home.
+- **No usage per point**: Google doesn't report it, so `top` only shows which point each device is on.
+- **The last hour is late**: it ends about 10 minutes ago. Google also spreads usage over blocks of about 5 minutes, so short bursts look lower and wider.
+- **Ranges may disagree**: Google counts 24h and 30d separately, so the newest day in 30d can differ from the 24h total. If a device is listed twice, its usage can be split differently too.
+- **Live rates may not add up**: the devices together can show less than the internet connection, especially for upload.
+- **Live starts empty**: it holds what `top` has seen since you started it.
 
 ## Monitoring devices
 
@@ -96,6 +119,12 @@ The job points at this folder, so run `install` again if you move it.
 - **`test` reports no ping replies**: check that the point has power and that the Mac is on the main network, not the guest network or a VPN.
 - **`speed` reports an aborted test**: for a point, check that it is online with `test`, then try again.
 
+## Development
+
+```sh
+.venv/bin/python -m unittest discover -s tests
+```
+
 ## Credits
 
-API details come from [nest-rebooter](https://github.com/joep1000/nest-rebooter) and [googlewifi-api](https://github.com/djtimca/googlewifi-api), both MIT licensed. The steps for the mesh speed test come from the [endpoint notes](https://github.com/spkon/ha_google_wifi/blob/HEAD/docs/API_ENDPOINTS.md) of ha_google_wifi.
+API details come from [nest-rebooter](https://github.com/joep1000/nest-rebooter) and [googlewifi-api](https://github.com/djtimca/googlewifi-api), both MIT licensed. The steps for the mesh speed test come from the [endpoint notes](https://github.com/spkon/ha_google_wifi/blob/HEAD/docs/API_ENDPOINTS.md) of ha_google_wifi, and the usage history request from its source.
