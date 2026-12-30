@@ -35,6 +35,7 @@ LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
 WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
 RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> style, worst first
+INTERNET_RATINGS = (("Great", 300e6, 30e6), ("OK", 30e6, 3e6), ("Weak", 0, 0))  # least down, up
 KEYS = ("↑↓ select  ←→ range  s sort  / find  p pause  r restart  ? help  q quit",
         "↑↓ ←→  s sort  / find  p pause  r restart  ? help  q quit",
         "s sort  / find  p pause  r restart  ? help  q quit",
@@ -71,8 +72,10 @@ HELP = (
     "• 24h and 30d may disagree: Google counts each separately, and can split a device that "
     "is listed twice differently.",
     "• Live starts empty: it holds what was seen since the program started.",
-    "• Ratings are Google's own. On a point other than the main router they seem to be "
+    "• Ratings of devices are Google's own. On a point other than the main router they seem to be "
     "capped by a value that is the same for all points, whatever their speed.",
+    "• The rating of the internet connection is this program's own, with the download speed "
+    "in Mbps. Great is at least 300 down and 30 up, OK at least 30 down and 3 up.",
     "• The speed to the router is from the last 'wifi-reboot speed --mesh'.",
     "• The speed of the internet connection is from the last test Google has stored, such as "
     "by 'wifi-reboot speed --internet'.",
@@ -303,6 +306,16 @@ def parse_speed_test(response):
     return max(((number(r, "receiveWanSpeedBps"), number(r, "transmitWanSpeedBps"), t)
                 for r in dicts(response.get("speedTestResults"))
                 if (t := timestamp(r.get("timestamp")))), key=lambda r: r[2], default=None)
+
+
+def internet_rating(result):
+    """(text, style) for our own rating of a speed test, with the download speed in Mbps."""
+    down, up, _ = result or (0, 0, 0)
+    if not down or not up:  # no test, or an aborted one
+        return "", ""
+    word = next(w for w, least_down, least_up in INTERNET_RATINGS
+                if down >= least_down and up >= least_up)
+    return f"{word} {down / 1e6:.0f}", RATINGS[word.upper()]
 
 
 def timestamp(text):
@@ -1186,7 +1199,8 @@ def main_frame(state, width, height, now):
     else:
         cells += [amount(n) for n in total(history["wan"])] if history else ["…", "…"]
     up = "online" if net and "live" not in state.errors else ""
-    internet = table_row(c, "▶ " if at == 0 else "  ", "Internet", up, ("", ""), cells,
+    internet = table_row(c, "▶ " if at == 0 else "  ", "Internet", up,
+                         internet_rating(state.speed_test), cells,
                          "sel" if at == 0 else "")
 
     first = state.scroll

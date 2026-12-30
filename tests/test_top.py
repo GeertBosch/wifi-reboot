@@ -594,6 +594,20 @@ class Drawing(unittest.TestCase):
         state.press("down")
         self.assertNotIn("↓9400", text(top.frame(state, 100, 34, BASE)))
 
+    def test_internet_rating(self):
+        for down, up, wanted in ((809, 739, ("Great 809", "great")), (300, 30, ("Great 300", "great")),
+                                 (299, 30, ("OK 299", "ok")), (900, 29, ("OK 900", "ok")),
+                                 (30, 3, ("OK 30", "ok")), (29, 30, ("Weak 29", "weak")),
+                                 (900, 2, ("Weak 900", "weak")), (0, 0, ("", ""))):
+            self.assertEqual(top.internet_rating((down * 1e6, up * 1e6, BASE)), wanted)
+        state = full_state()
+        self.assertNotRegex(text(top.frame(state, 100, 34, BASE)), "Internet +online +(Great|OK|Weak)")
+        state.speed_test = (809e6, 739e6, BASE)
+        for state.selected in (None, "d01"):
+            line = top.frame(state, 100, 34, BASE)[2]
+            self.assertRegex(text([line]), "Internet +online +Great 809 ")
+        self.assertIn("great", [style for part, style in line if "Great" in part])
+
     def test_list_shows_the_weakest_connection(self):
         def rated(word, score):
             return {"speedRating": word.upper(), "speedText": word, "numericSpeedRating": score}

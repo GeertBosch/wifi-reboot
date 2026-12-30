@@ -73,6 +73,14 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Wired devices have no rating and show `wired`.
 
+The rating of the internet connection is not Google's. It comes from the last internet speed test, and its number is the download speed in Mbps, such as `Great 809`. It is empty if there is no test result. Both speeds must be high enough for a rating.
+
+| Rating | Download | Upload |
+| --- | --- | --- |
+| `Great` | at least 300 Mbps | at least 30 Mbps |
+| `OK` | at least 30 Mbps | at least 3 Mbps |
+| `Weak` | anything else | anything else |
+
 A device whose internet access is paused, here or in Google Home, shows `paused` instead of its download rate. Select it to see until when, if the pause has an end.
 
 | Key | What it does |
