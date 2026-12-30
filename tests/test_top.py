@@ -707,7 +707,8 @@ class Drawing(unittest.TestCase):
         screen = text(top.frame(state, 92, 30, BASE + 2)).splitlines()
         self.assertIn("live: no route", screen[0])
         state.errors.clear()
-        self.assertIn("updated 2s ago", text(top.frame(state, 92, 30, BASE + 2)))
+        self.assertRegex(text(top.frame(state, 92, 30, BASE + 2)).splitlines()[0],
+                         r"^┌─ wifi-reboot top ─+ \d\d:\d\d:\d\d ─┐$")
 
     def test_workers_report_errors_and_back_off(self):
         class Stop:

@@ -892,25 +892,21 @@ def age(seconds):
 
 
 def header(state, width, now):
-    """The top border: the clock, the age of the data shown and any error."""
+    """The top border: the clock, and any error or that the data is still loading."""
     rng = state.range
     failed = sorted(state.errors, key=lambda r: (r != rng, r != "live", r))
-    source = failed[0] if failed else rng
-    fresh = (f"updated {age(now - state.updated[source])} ago" if source in state.updated
-             else "loading…" if not failed else "")
-    error = ""
+    status = "" if rng in state.updated else "loading…"
     if failed:
-        error = ("" if source == rng else f"{source}: ") + state.errors[source]
+        status = ("" if failed[0] == rng else f"{failed[0]}: ") + state.errors[failed[0]]
     clock = time.strftime("%H:%M:%S", time.localtime(now))
     title, room = "wifi-reboot top", width - 4
     # Drop the clock, then the title, before cutting an error short.
-    for name, parts in ((title, (clock, fresh, error)), (title, (fresh, error)),
-                        ("", (fresh, error))):
+    for name, parts in ((title, (clock, status)), (title, (status,)), ("", (status,))):
         note = " · ".join(p for p in parts if p)
         if text_width(note) + 2 + (len(name) + 2 if name else 0) <= room:
             break
     else:
-        note = pad(" · ".join(p for p in (error, fresh) if p), room - 2)
+        note = pad(status, room - 2)
     return rule(width, "┌", "┐", name, note)
 
 
