@@ -466,10 +466,10 @@ def cmd_ping(_):
         raise Failure(f"No ping replies from: {', '.join(silent)}")
 
 
-def run_operation(path, call, what, seconds):
+def run_operation(path, call, what, seconds, *body):
     """Start an operation and wait until Google reports it done."""
     # Sent exactly once: a retry could start a second test alongside the first.
-    res = call("POST", path)
+    res = call("POST", path, *body)
     op = res.get("operation") or res
     end = time.monotonic() + seconds
     while (state := op.get("operationState")) != "DONE":
@@ -523,6 +523,26 @@ def mesh_speed(group_id, ap_id, root_id, call):
                   "preparing the main router", 20)
     run_operation(f"/accesspoints/{ap_id}/meshSpeedTest?serverApId={root_id}&prettyPrint=false",
                   call, "the test", 60)
+    return new_result(latest, before)
+
+
+def device_speed(i, source):
+    """Measure the speed from the point a device is on to that device: [Mbps]."""
+    station = source.stations().get(i)
+    if not station or not station.get("connected"):
+        raise Failure("the device is offline")
+    point = wifi_top.point_id(station)
+    if not point:  # Google would report the test done, but store no result
+        raise Failure("wired devices can't be tested")
+
+    def latest():
+        return max(((r["timestamp"], int(r.get("throughputBps", 0)))
+                    for r in source.device_speeds().get("stationResults", [])
+                    if r.get("stationId") == i), default=None)
+
+    before = latest()
+    run_operation(f"/accesspoints/{point}/wifiblasterSpeedTest?prettyPrint=false", source.call,
+                  "the test", 30, {"stationIds": [i]})
     return new_result(latest, before)
 
 
@@ -804,6 +824,11 @@ class UsageSource:
         """The stored results of mesh speed tests; doesn't run any."""
         return self.get("meshSpeedTestResults?maxResultCount=50&prettyPrint=false")
 
+    def device_speeds(self):
+        """The stored results of device speed tests; doesn't run any."""
+        # Unlike the other results, Google refuses maxResultCount here.
+        return self.get("wifiblasterSpeedTestResults?prettyPrint=false")
+
     def speed_test(self):
         """The stored result of the last internet speed test; doesn't run one."""
         # Google answers HTTP 500 when asked for more than one result here.
@@ -833,17 +858,21 @@ def cmd_top(_):
     def lookup(ips):
         return {ip: (mac, vendor(mac, vendors)) for ip, mac in mac_addresses(ips).items()}
 
-    def measure(point):
+    def measure(target):
         group_id = cfg["group_id"]
-        return (internet_speed(group_id, source.call) if point is None
-                else mesh_speed(group_id, point, router, source.call))
+        if target is None:
+            return internet_speed(group_id, source.call)
+        if target in by_id:
+            return mesh_speed(group_id, target, router, source.call)
+        return device_speed(target, source)
 
     try:
         wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,),
                      router, lookup, source.speeds,
                      lambda point: restart_point(by_id[point], source.call),
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
-                     lambda: wired_points(aps), source.speed_test, measure)
+                     lambda: wired_points(aps), source.speed_test, measure,
+                     source.device_speeds)
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 

@@ -99,18 +99,20 @@ A device whose internet access is paused, here or in Google Home, shows `paused`
 | `/` | Filter by device name, point or IP address |
 | `p` | Pause the selected device, or unpause it, after you confirm with `y` |
 | `r` | Restart the point the selected device is on, after you confirm with `y` |
-| `t` | Test the speed between the main router and the point the selected device is on; with Internet selected, test the internet connection and every point |
+| `t` | Test the speed from its point to the selected device, and between the main router and that point; with Internet selected, test the internet connection and every point |
 | `?` | Help |
 | `q` | Quit |
 
 In a window of at least 76 columns and 16 lines, the details are next to the histograms:
 
-- **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
+- **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to device` is the measured speed from its point to the device itself, if it was tested on that point. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
 - **For the internet connection**: the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
 The speeds to the main router come from the last `./wifi-reboot speed --mesh` or `--point`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` shows new results within about a minute.
 
-With Internet selected, `t` runs the same tests as `./wifi-reboot speed`, one at a time, while `top` keeps working. The border below the details shows which test is running, and each result appears as soon as it is in. The [notes about `speed`](#measuring-speed) apply here too: the internet test can transfer a gigabyte or more. With a device selected, `t` tests only the point that device is on, which takes about 15 seconds. That doesn't work for wired devices and devices on the main router itself. Quitting `top` skips the tests that have not started yet.
+With Internet selected, `t` runs the same tests as `./wifi-reboot speed`, one at a time, while `top` keeps working. The border below the details shows which test is running, and each result appears as soon as it is in. The [notes about `speed`](#measuring-speed) apply here too: the internet test can transfer a gigabyte or more. With a device selected, `t` tests the two hops to that device: from its point to the device, about 5 seconds, and then between the main router and that point, about 15 seconds. For a device on the main router there is only the first. Wired devices can't be tested. Quitting `top` skips the tests that have not started yet.
+
+The device test is the one in Google Home, and `top` shows results from there too. The point sends the device about a second of traffic at full speed, tens of megabytes on a fast connection, over Wi-Fi only: it doesn't use the internet connection. It measures only the download direction, and nothing has to run on the device. Being so short, it varies: one Mac got from 470 to 670 Mbps in a few minutes. Test a few times, and look for large differences, such as a device that gets 1 Mbps.
 
 Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network.
 
@@ -122,6 +124,7 @@ What Google's figures do and don't show:
 
 - **Internet traffic only**: the history leaves out transfers between devices at home.
 - **Wired devices are on an unknown point**: Google reports the main router for all of them, even those wired to another point. `top` and `monitor` therefore show their point as `unknown`, `r` doesn't work on them, and the number of devices per point leaves them out.
+- **The point can be out of date**: after a point restarts, its devices move to others, but Google may keep listing them on the old point; we saw this last for at least 14 minutes. `top` then shows the wrong point, `r` would restart the wrong one, and `t` fails for the device because "Google stored no new result". For this Mac, `ping` gives a hint: the point it is really on usually has the lowest median. Turning the device's Wi-Fi off and on may help.
 - **No usage per point**: Google doesn't report it, so `top` only shows which point each device is on.
 - **The last hour is late**: it ends about 10 minutes ago. Google also spreads usage over blocks of about 5 minutes, so short bursts look lower and wider.
 - **Ranges may disagree**: Google counts 24h and 30d separately, so the newest day in 30d can differ from the 24h total. If a device is listed twice, its usage can be split differently too.

@@ -761,7 +761,8 @@ if sys.argv[2] == "block":
 before = attrs()
 wifi_top.run(fetch_live, fetch_history, {"p": "Attic"}, lambda s: "kettle \\U0001F3AE",
              lambda s: "wired", (OSError,), restart=lambda point: "QUUX", pause=lambda i, on: "ZYGOTE",
-             router="p", fetch_speeds=dict, fetch_speed_test=dict, measure=lambda point: [1, 1])
+             router="p", fetch_speeds=dict, fetch_speed_test=dict, measure=lambda point: [1, 1],
+             fetch_device_speeds=dict)
 print("RESTORED" if attrs() == before else "CHANGED", flush=True)
 """
 
@@ -869,14 +870,13 @@ class SpeedTests(unittest.TestCase):
         self.assertIn("Still testing", self.state.notice[0])
         self.assertEqual(self.started, [[None, "ap3", "ap2"]])
 
-    def test_a_device_tests_its_point(self):
+    def test_a_device_tests_itself_and_its_point(self):
         devices = [station("a", "ap2"), station("bb", "ap1"), station("ccc", "gone"),
                    {**station("dddd", "ap1"), "connectionType": "WIRED"},
                    station("eeeee", "ap2", connected=False)]
         self.state.add_live(live(*[(d, 1, 1) for d in devices]), BASE)
         top.frame(self.state, 100, 34, BASE)
-        for selected, wanted in (("bb", "on the main router"), ("ccc", "which point this"),
-                                 ("dddd", "wired device"), ("eeeee", "offline")):
+        for selected, wanted in (("ccc", "which point this"), ("dddd", "wired device"), ("eeeee", "offline")):
             self.state.selected, self.state.notice = selected, ("", 0)
             self.assertNotIn("t test", self.last_line())
             self.state.press("t")
@@ -885,12 +885,37 @@ class SpeedTests(unittest.TestCase):
         self.state.selected, self.state.notice = "a", ("", 0)
         self.assertEqual(self.label(), "t test")
         self.state.press("t")
-        self.assertEqual(self.started, [["ap2"]])
-        seen = []
-        top.test_worker(self.state, ["ap2"], lambda p: seen.append((p, self.label())),
-                        {"speeds": dict}, (OSError,))
-        self.assertEqual(seen, [("ap2", "testing Greenhouse…")])
-        self.assertEqual(self.label(time.time()), "test done")
+        self.assertEqual(self.started, [["a", "ap2"]])
+        now, seen = int(time.time()), []
+        result = {"stationId": "a", "apId": "ap2", "timestamp": stamp(now),
+                  "throughputBps": "526487936"}
+        top.test_worker(self.state, ["a", "ap2"], lambda i: seen.append((i, self.label())),
+                        {"speeds": dict, "device speeds": lambda: {"stationResults": [result]}},
+                        (OSError,))
+        self.assertEqual(seen, [("a", "testing 1/2: toaster-a…"),
+                                ("ap2", "testing 2/2: Greenhouse…")])
+        self.assertEqual(self.label(now), "tests done")
+        self.assertRegex(text(top.frame(self.state, 100, 34, now)), "to device +526 Mbps · ")
+        self.state.testing, self.state.selected = False, "bb"  # on the main router
+        self.state.press("t")
+        self.assertEqual(self.started[1:], [["bb"]])
+
+    def test_device_speeds(self):
+        def result(ago, bps, i="a", ap="ap2"):
+            return {"stationId": i, "apId": ap, "timestamp": stamp(BASE - ago),
+                    "throughputBps": bps}
+
+        a = station("a", "ap2")
+        for results, wanted in (
+                ([], ""), ([{}, None, {"stationId": "a"}], ""), ([result(60, "9", "b")], ""),
+                ([result(60, "90000000", ap="ap1")], ""),  # it was on another point then
+                ([result(600, "538722")], "0.5 Mbps · 10m ago"),
+                ([result(600, "9960000"), result(900, "5")], "10 Mbps · 10m ago"),
+                ([result(600, "23160778"), result(60, "-8")], "23 Mbps · 10m ago")):
+            self.state.set_device_speeds({"stationResults": results}, BASE)
+            self.assertEqual(self.state.to_device(a, BASE), wanted)
+        with self.assertRaises(ValueError):
+            self.state.set_device_speeds([], BASE)
 
     def test_results_and_status_appear_as_they_arrive(self):
         now, seen, results = int(time.time()), [], []

@@ -21,7 +21,7 @@ SPAN = {"1h": 3600, "24h": 86400, "30d": 30 * 86400}
 PER = {"1h": "minute", "24h": "hour", "30d": "day"}
 PER_SECONDS = {"1h": 60, "24h": 3600, "30d": 86400}
 INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600,  # seconds between fetches
-            "speeds": 60, "speed test": 60, "wired": 60}
+            "speeds": 60, "speed test": 60, "device speeds": 60, "wired": 60}
 SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to right
 MAX_SAMPLES = 720
 SORT_SECONDS = 30
@@ -50,9 +50,9 @@ HELP = (
     "/                filter by name, point or IP; Enter keeps, Esc clears",
     "p                pause or unpause the internet access of the device; asks first",
     "r                restart the point of the selected device; asks first",
-    "t                test the speed between the main router and the point of the selected "
-    "device; with Internet selected, test the internet connection and every point, which "
-    "takes a few minutes and briefly uses the full connection",
+    "t                test the speed from its point to the selected device, and between the "
+    "main router and that point; with Internet selected, test the internet connection and "
+    "every point, which takes a few minutes and briefly uses the full connection",
     "?                close this help",
     "q or Ctrl-C      quit",
     "",
@@ -76,6 +76,8 @@ HELP = (
     "capped by a value that is the same for all points, whatever their speed.",
     "• The rating of the internet connection is this program's own, with the download speed "
     "in Mbps. Great is at least 300 down and 30 up, OK at least 30 down and 3 up.",
+    "• The speed to the device is from its last test, here or in Google Home. It "
+    "is the download speed over Wi-Fi alone, in a test of about a second, so it varies.",
     "• The speed to the router is from the last 'wifi-reboot speed --mesh'.",
     "• The speed of the internet connection is from the last test Google has stored, such as "
     "by 'wifi-reboot speed --internet'.",
@@ -296,6 +298,18 @@ def parse_speeds(response):
     return out
 
 
+def parse_device_speeds(response):
+    """{station id: (point id, bits per second, when)} from the newest valid device tests."""
+    if not isinstance(response, dict):
+        raise ValueError("unexpected response")
+    out = {}
+    for r in dicts(response.get("stationResults")):
+        i, t, bps = r.get("stationId"), timestamp(r.get("timestamp")), number(r, "throughputBps")
+        if isinstance(i, str) and t and bps and t > out.get(i, (None, 0, 0))[2]:
+            out[i] = (r.get("apId"), bps, t)
+    return out
+
+
 def parse_speed_test(response):
     """(download, upload, when) of the newest internet speed test; None if there is none.
 
@@ -384,6 +398,7 @@ class State:
         self.live_stations = {}
         self.quality, self.mesh = {}, {}  # ratings by station and by point id
         self.speeds = None  # mesh speed tests by point id, once loaded
+        self.device_speeds = {}  # speed tests by station id
         self.speed_test = None  # the last internet speed test, if there is any
         self.wired = {}  # point id -> is something plugged into it? Only those known
         self.macs = {}  # (station id, IP) -> (MAC, vendor), ("", "") if not found
@@ -430,6 +445,13 @@ class State:
             self.updated["speeds"] = now
             self.errors.pop("speeds", None)
 
+    def set_device_speeds(self, response, now):
+        speeds = parse_device_speeds(response)
+        with self.lock:
+            self.device_speeds = speeds
+            self.updated["device speeds"] = now
+            self.errors.pop("device speeds", None)
+
     def set_speed_test(self, response, now):
         result = parse_speed_test(response)
         with self.lock:
@@ -453,6 +475,14 @@ class State:
             return "untested", ""
         bps, t = self.speeds[point]
         return f"{bps / 1e6:.0f} Mbps", age(now - t)
+
+    def to_device(self, station, now):
+        """The last speed test between a device and the point it is on now, as text."""
+        point, bps, t = self.device_speeds.get(station["id"], (None, 0, 0))
+        if not bps or point != point_id(station):  # it says nothing about another point
+            return ""
+        mbps = bps / 1e6
+        return f"{mbps:.{0 if mbps >= 9.95 else 1}f} Mbps · {age(now - t)} ago"
 
     def set_history(self, rng, response, now):
         parsed = parse_history(response, SPAN[rng])
@@ -654,7 +684,7 @@ class State:
                             self.label(self.name, station))
 
     def test_targets(self):
-        """What t tests: (ids of points, with None for the internet; why there are none)."""
+        """What t tests: (ids of devices and points, None for the internet; why there are none)."""
         if self.selected is None:
             others = [i for i in self.ordered_points() if i != self.router]
             return [None, *(others if self.router else [])], ""
@@ -664,11 +694,9 @@ class State:
         point = point_id(station)
         if station.get("connectionType") == "WIRED":
             return [], "Google doesn't say which point a wired device is on"
-        if point not in self.points or not self.router:
+        if point not in self.points:
             return [], "Google doesn't say which point this device is on"
-        if point == self.router:
-            return [], "This device is on the main router; select Internet to test that"
-        return [point], ""
+        return [station["id"], *([point] if self.router and point != self.router else [])], ""
 
     def start_test(self):
         """Handle t: test the speeds that belong to the selection."""
@@ -971,12 +999,14 @@ def device_details(state, station, online, width, now):
     speed, tested = state.to_router(point, now) if online and point and point != state.router else ("", "")
     if tested:
         speed += f" · {tested} ago"
+    to_device = state.to_device(station, now) if online else ""
     streams = number(station, "numberOfRxSpatialStream")
     fields = [("status", [(paused(station, now), "ok") if online else ("offline", "")]),
               ("last seen", [("" if online else last_seen(station), "")]),
               ("device", device),
               ("link", [(link, "")]),
               ("point", [(point_name, "")]),
+              ("to device", [(to_device, "")]),
               ("to router", [(speed, "")]),
               ("IP", [(ip, "")]),
               ("MAC", [(mac, "")]),
@@ -1265,6 +1295,8 @@ def worker(state, rng, fetch, errors, stop):
                 state.add_live(fetch(), time.time())
             elif rng == "speeds":
                 state.set_speeds(fetch(), time.time())
+            elif rng == "device speeds":
+                state.set_device_speeds(fetch(), time.time())
             elif rng == "speed test":
                 state.set_speed_test(fetch(), time.time())
             elif rng == "wired":
@@ -1316,21 +1348,29 @@ def pause_worker(state, station, on, pause, errors):
 def test_worker(state, targets, measure, refresh, errors):
     """Run speed tests one at a time, as simultaneous ones would compete.
 
-    targets has the ids of the points to test, with None for the internet connection.
+    targets has the ids of the devices and points to test, None for the internet connection.
     refresh has a function for each part of the state that fetches its new results.
     """
     failed = []
-    for n, point in enumerate(targets, 1):
-        name = "internet" if point is None else clean(state.points[point])
+    for n, target in enumerate(targets, 1):
+        if target is None:
+            name = "internet"
+        elif target in state.points:
+            name = clean(state.points[target])
+        else:
+            with state.lock:
+                name = state.label(state.name, state.stations().get(target, ({},))[0])
         count = f"{n}/{len(targets)}: " if len(targets) > 1 else ""
         state.set_test_status(f"testing {count}{name}…")
-        problem = outcome(f"Testing {name}", lambda: measure(point) and None, errors)
+        problem = outcome(f"Testing {name}", lambda: measure(target) and None, errors)
         if problem:
             failed.append(name)
             state.tell(problem)
         try:
-            if point is None:
+            if target is None:
                 state.set_speed_test(refresh["speed test"](), time.time())
+            elif target not in state.points:
+                state.set_device_speeds(refresh["device speeds"](), time.time())
             else:
                 state.set_speeds(refresh["speeds"](), time.time())
         except Exception:
@@ -1421,7 +1461,7 @@ def avoid_repeat():
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
         fetch_speeds=None, restart=None, pause=None, is_self=None, fetch_wired=None,
-        fetch_speed_test=None, measure=None):
+        fetch_speed_test=None, measure=None, fetch_device_speeds=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
@@ -1430,8 +1470,9 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     is_self tells whether a station is this computer, which can't be paused.
     fetch_wired returns {point id: is something plugged into it?}.
     measure runs a speed test and waits for it: between the main router and the point with
-    the given id, or of the internet connection if that is None. The results come from
-    fetch_speeds and fetch_speed_test, which it needs.
+    the given id, between the device with that id and its point, or of the internet
+    connection if it is None. The results come from fetch_speeds, fetch_device_speeds and
+    fetch_speed_test, which it needs.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1452,6 +1493,8 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     fetches = {rng: fetch_live if rng == "live" else fetch_history for rng in RANGES}
     if fetch_speeds:
         fetches["speeds"] = fetch_speeds
+    if fetch_device_speeds:
+        fetches["device speeds"] = fetch_device_speeds
     if fetch_speed_test:
         fetches["speed test"] = fetch_speed_test
     if fetch_wired:

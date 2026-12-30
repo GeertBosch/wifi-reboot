@@ -63,5 +63,40 @@ class Speed(unittest.TestCase):
             self.assertIn(message, self.output)
 
 
+class DeviceSpeed(unittest.TestCase):
+    def measure(self, station, results):
+        """Test device "D"; results are the stored speeds before and after."""
+        self.posts, stored = [], iter(results)
+
+        def api(method, path, token, body=None):
+            if method == "POST":
+                self.posts.append((path, body))
+                return {"operation": {"operationId": "O", "operationState": "CREATED"}}
+            if path.startswith("/operations/O"):
+                return {"operationState": "DONE"}
+            if "/stations" in path:
+                return {"stations": [{"id": "D", "apId": "S", **station}]}
+            n, bps = next(stored)
+            return {"stationResults": [
+                {"stationId": "other", "timestamp": "9", "throughputBps": "1"},
+                {"stationId": "D", "timestamp": str(n), "throughputBps": str(bps)}]}
+
+        with mock.patch.object(w, "api", api), mock.patch.object(w.time, "sleep"):
+            return w.device_speed("D", w.UsageSource({"group_id": "G"}, "t"))
+
+    def test_waits_for_the_new_result(self):
+        self.assertEqual(self.measure({"connected": True}, [(1, 5000000), (1, 5000000), (2, 526000000)]),
+                         [526])
+        self.assertEqual(self.posts, [("/accesspoints/S/wifiblasterSpeedTest?prettyPrint=false",
+                                       {"stationIds": ["D"]})])
+
+    def test_refused_without_testing(self):
+        for station, message in (({}, "offline"),
+                                 ({"connected": True, "connectionType": "WIRED"}, "wired")):
+            with self.assertRaisesRegex(w.Failure, message):
+                self.measure(station, [])
+            self.assertEqual(self.posts, [])
+
+
 if __name__ == "__main__":
     unittest.main()
