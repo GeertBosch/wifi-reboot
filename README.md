@@ -46,7 +46,9 @@ Wherever a command takes the name of a point, part of it is enough, such as `--p
 
 ## Pausing devices
 
-`pause` and `unpause` take a device's name as `top` and `monitor` show it, such as `pause "Living Room TV"`, or its IP address. If several devices share the name, the command lists their addresses and changes nothing. It waits until Google shows the change, usually a second or so.
+`pause` and `unpause` take a device's name as `top` and `monitor` show it, such as `pause "Living Room TV"`, or its IP address. If several devices share the name, the command lists them and changes nothing; then use the name with the code, such as `pause "Watch (1A2B3C)"`. Otherwise it waits until Google shows the change, usually a second or so.
+
+That code is the end of Google's own ID for the device, not of its MAC address. `top` and `monitor` add it to every device without a name, and to every device that shares its name with another, even if the other one is offline.
 
 - A pause started here has no end time: it lasts until you unpause the device, here or in Google Home.
 - Unpausing also ends a pause that was started in Google Home. Whether it can override a scheduled pause is untested.

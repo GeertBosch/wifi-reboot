@@ -22,20 +22,53 @@ def device(i, name, ip=None, status=None):
     return s
 
 
-class FindStation(unittest.TestCase):
+class FreshNames(unittest.TestCase):
+    """Starts each test without any names from earlier ones."""
+
+    def setUp(self):
+        for name in ("seen_names", "shared_names"):
+            patch = mock.patch.object(w, name, type(getattr(w, name))())
+            patch.start()
+            self.addCleanup(patch.stop)
+
+
+class Names(FreshNames):
+    def test_namesakes_get_a_code(self):
+        watch, other = device("id-1A2B3C", "Watch", "10.0.0.5"), device("id-4D5E6F", "watch ")
+        host = {"id": "id-777777", "friendlyName": "Unnamed device", "dhcpHostname": "Watch*"}
+        w.remember_names({"id-1A2B3C": watch})
+        self.assertEqual(w.station_name(watch), "Watch")
+        w.remember_names({"id-4D5E6F": other})  # offline, and the first is no longer listed
+        for s, name in ((watch, "Watch (1A2B3C)"), (other, "watch (4D5E6F)"),
+                        (host, "Watch (777777)"), ({"id": "id-888888"}, "unnamed (888888)"),
+                        (device("x", "Kettle"), "Kettle")):
+            self.assertEqual(w.station_name(s), name)
+
+    def test_live_data_teaches_names_too(self):
+        source = w.UsageSource({"group_id": "G"}, "t")
+        watches = [device("id-1A2B3C", "Watch"), device("id-4D5E6F", "Watch")]
+        for reply in ({"stationMetrics": [{"station": s} for s in watches]}, {}, [], None):
+            with mock.patch.object(w, "api", return_value=reply):
+                self.assertEqual(source.live(), reply)
+            self.assertEqual(w.station_name(watches[0]), "Watch (1A2B3C)")
+
+
+class FindStation(FreshNames):
     def test_names_and_addresses(self):
         found = {s["id"]: s for s in (device("a", "Kettle", "10.0.0.5"), device("b", "Lamp"),
                                       device("c", "Lamp", "10.0.0.6"))}
         self.assertEqual(w.find_station(found, " kettle ")["id"], "a")
         self.assertEqual(w.find_station(found, "10.0.0.6")["id"], "c")
-        for name, reason in (("lamp", r"Several.*10\.0\.0\.6, offline"),
+        w.remember_names(found)
+        self.assertEqual(w.find_station(found, "lamp (B)")["id"], "b")
+        for name, reason in (("lamp", r"Several.*Lamp \(b\) offline, Lamp \(c\) 10\.0\.0\.6"),
                              ("kett", "Similar.*Kettle"),
                              ("", "No device"), ("10.0.0.7", "No device")):
             with self.assertRaisesRegex(w.Failure, reason):
                 w.find_station(found, name)
 
 
-class PauseStation(unittest.TestCase):
+class PauseStation(FreshNames):
     def pause(self, pause, *lists, reply=None, mac="10.0.0.9"):
         """Pause with a fake clock and API; lists are the device's records over time."""
         self.sent, clock, lists = [], [1000.0], list(lists)

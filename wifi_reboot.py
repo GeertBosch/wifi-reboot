@@ -38,6 +38,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -592,7 +593,7 @@ def cmd_speed(args):
 
 def stations(group_id, token):
     res = api("GET", f"/groups/{group_id}/stations?prettyPrint=false", token)
-    return {s["id"]: s for s in res.get("stations", [])}
+    return remember_names({s["id"]: s for s in res.get("stations", [])})
 
 
 def mac_addresses(ips):
@@ -657,10 +658,38 @@ def vendor(mac, vendors):
     return next((vendors[digits[:n]] for n in (9, 7, 6) if digits[:n] in vendors), "")
 
 
-def station_name(s):
+seen_names = {}  # device id -> own name, of every device seen since the start
+shared_names = set()  # the names in there that several devices have
+
+
+def own_name(s):
+    """What a device is called, or "" for nothing; several can have the same name."""
     name = s.get("friendlyName", "")
-    if name in ("", "Unnamed device"):
-        name = s.get("dhcpHostname", "").strip("*") or f"unnamed ({s['id'][-6:]})"
+    return s.get("dhcpHostname", "").strip("*") if name in ("", "Unnamed device") else name
+
+
+def same_name(name):
+    """The form of a name to compare: "watch " is the same as "Watch"."""
+    return name.strip().casefold()
+
+
+def remember_names(found):
+    """Learn from {id: device} which names are shared; returns the same devices.
+
+    Names are never forgotten, as Google's list drops and re-adds offline devices.
+    """
+    global shared_names
+    seen_names.update({i: same_name(own_name(s)) for i, s in found.items()})
+    counts = Counter(list(seen_names.values()))  # a copy, as other threads can add names
+    shared_names = {name for name, count in counts.items() if count > 1}
+    return found
+
+
+def station_name(s):
+    """A device's name, with the end of its id if it has none or shares it."""
+    name = own_name(s)
+    if not name or same_name(name) in shared_names:
+        name = f"{name.strip() or 'unnamed'} ({s['id'][-6:]})"
     return name
 
 
@@ -815,10 +844,16 @@ class UsageSource:
             raise Failure(f"can't reach Google ({type(e).__name__})")
 
     def stations(self):
-        return {s["id"]: s for s in self.get("stations?prettyPrint=false").get("stations", [])}
+        found = self.get("stations?prettyPrint=false").get("stations", [])
+        return remember_names({s["id"]: s for s in found})
 
     def live(self):
-        return self.get("realtimeMetrics?prettyPrint=false")
+        response = self.get("realtimeMetrics?prettyPrint=false")
+        try:  # a new device can have the name of another
+            remember_names(wifi_top.parse_live(response, 0)[1])
+        except (ValueError, TypeError, AttributeError):
+            pass  # top reports a response it can't read
+        return response
 
     def speeds(self):
         """The stored results of mesh speed tests; doesn't run any."""
@@ -854,6 +889,7 @@ def cmd_top(_):
     router = next((ap["id"] for ap in aps if is_main_router(ap)), None)
     source = UsageSource(cfg, token)
     vendors = load_vendors()  # before the display starts, because it can print
+    source.stations()  # learns the names of offline devices too, to tell namesakes apart
 
     def lookup(ips):
         return {ip: (mac, vendor(mac, vendors)) for ip, mac in mac_addresses(ips).items()}
@@ -1030,14 +1066,17 @@ def cmd_reboot(args):
 
 def find_station(found, name):
     """The device with a name, as top and monitor show it, or an IP address."""
-    wanted = name.strip().casefold()
-    named = [s for s in found.values() if station_name(s).strip().casefold() == wanted]
+    wanted = same_name(name)
+    named = [s for s in found.values()
+             if wanted and wanted in (same_name(station_name(s)), same_name(own_name(s)))]
     matches = [s for s in found.values() if wanted and s.get("ipAddress") == wanted] or named
     if len(matches) == 1:
         return matches[0]
     if matches:
-        places = ", ".join(sorted(s.get("ipAddress") or "offline" for s in matches))
-        raise Failure(f"Several devices are called {name!r}: {places}. Use an IP address instead.")
+        places = ", ".join(sorted(f"{station_name(s)} {s.get('ipAddress') or 'offline'}"
+                                  for s in matches))
+        raise Failure(f"Several devices are called {name!r}: {places}. "
+                      "Use the name with the code, or an IP address.")
     near = sorted({station_name(s) for s in found.values()
                    if wanted and wanted in station_name(s).casefold()})
     raise Failure(f"No device is called {name!r}. "
