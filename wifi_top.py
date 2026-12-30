@@ -400,6 +400,7 @@ class State:
     def __init__(self, points, name, link, router=None):
         self.points, self.name, self.link = points, name, link
         self.router = router  # id of the main router
+        self.network = ""  # name of the Wi-Fi network
         self.lock = threading.RLock()
         self.samples = deque(maxlen=MAX_SAMPLES)
         self.live_stations = {}
@@ -892,7 +893,7 @@ def age(seconds):
 
 
 def header(state, width, now):
-    """The top border: the clock, and any error or that the data is still loading."""
+    """The top border: the network, the clock, and any error or that data is still loading."""
     rng = state.range
     failed = sorted(state.errors, key=lambda r: (r != rng, r != "live", r))
     status = "" if rng in state.updated else "loading…"
@@ -907,7 +908,14 @@ def header(state, width, now):
             break
     else:
         note = pad(status, room - 2)
-    return rule(width, "┌", "┐", name, note)
+    [(line, style)] = rule(width, "┌", "┐", name, note)
+    network = f" {clean(state.network)} "
+    size = text_width(network)
+    start = (width - size) // 2
+    # Centered, if that leaves some of the line on both sides.
+    if state.network and set(line[start - 1:start + size + 1]) == {"─"}:
+        line = line[:start] + network + line[start + size:]
+    return [(line, style)]
 
 
 def axis(stamps, bucket, step, available, live):
@@ -1520,7 +1528,7 @@ def avoid_repeat():
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
         fetch_speeds=None, restart=None, pause=None, is_self=None, check_points=None,
-        fetch_speed_test=None, measure=None, fetch_device_speeds=None):
+        fetch_speed_test=None, measure=None, fetch_device_speeds=None, network=""):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
@@ -1532,7 +1540,7 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     measure runs a speed test and waits for it: between the main router and the point with
     the given id, between the device with that id and its point, or of the internet
     connection if it is None. The results come from fetch_speeds, fetch_device_speeds and
-    fetch_speed_test, which it needs.
+    fetch_speed_test, which it needs. network is the name to show for the Wi-Fi network.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1541,6 +1549,7 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     os.environ.setdefault("ESCDELAY", "25")
     avoid_repeat()
     state = State(points, name, link, router)
+    state.network = network
     if restart:
         state.restart = lambda point: threading.Thread(
             target=restart_worker, args=(state, point, restart, errors), daemon=True).start()

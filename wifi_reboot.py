@@ -883,7 +883,9 @@ def cmd_top(_):
         raise Failure("top needs a terminal")
     cfg = load()
     token = access_token(cfg)
-    aps = saved_group(cfg, token)["accessPoints"]
+    group = saved_group(cfg, token)
+    aps = group["accessPoints"]
+    network = group.get("groupSettings", {}).get("wlanSettings", {}).get("privateSsid", "")
     by_id = {ap["id"]: ap for ap in aps}
     points = {i: point_name(ap) for i, ap in by_id.items()}
     router = next((ap["id"] for ap in aps if is_main_router(ap)), None)
@@ -908,7 +910,7 @@ def cmd_top(_):
                      lambda point: restart_point(by_id[point], source.call),
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
                      lambda: check_points(aps), source.speed_test, measure,
-                     source.device_speeds)
+                     source.device_speeds, network)
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 

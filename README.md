@@ -79,7 +79,7 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 ## Watching usage
 
-`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you pause a device with `p` or restart a point with `r`; `t` runs speed tests. Rates are in bits per second, totals in bytes. The rate shown with the busiest minute, hour or day is the average over that period, so short peaks were higher; it is left out where there is no room.
+`top` shows the name of the Wi-Fi network in the top border, if there is room. It lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you pause a device with `p` or restart a point with `r`; `t` runs speed tests. Rates are in bits per second, totals in bytes. The rate shown with the busiest minute, hour or day is the average over that period, so short peaks were higher; it is left out where there is no room.
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Wired devices have no rating and show `wired`.
 

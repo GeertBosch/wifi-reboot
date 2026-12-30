@@ -710,6 +710,25 @@ class Drawing(unittest.TestCase):
         self.assertRegex(text(top.frame(state, 92, 30, BASE + 2)).splitlines()[0],
                          r"^┌─ wifi-reboot top ─+ \d\d:\d\d:\d\d ─┐$")
 
+    def test_network_name(self):
+        state = new_state()
+        state.set_history("1h", history([(60, 5, 5)]), BASE)
+        for name in ("Home", "漢字 net", "x" * 32):
+            state.network, shown = name, []
+            for width in range(40, 130):
+                line = text(top.frame(state, width, 30, BASE)[:1])
+                self.assertEqual(top.text_width(line), width)
+                before, found, after = line.partition(f"─ {name} ─")
+                shown.append(bool(found))
+                if found:
+                    self.assertLessEqual(abs(top.text_width(before) - top.text_width(after)), 1)
+            self.assertEqual(shown, sorted(shown))  # once there is room, it stays
+            self.assertEqual((shown[0], shown[-1]), (False, True))
+        state.fail("1h", "HTTP 503 " * 20)
+        line = text(top.frame(state, 100, 30, BASE)[:1])
+        self.assertIn("HTTP 503", line)
+        self.assertNotIn("xx", line)
+
     def test_workers_report_errors_and_back_off(self):
         class Stop:
             delays = []
