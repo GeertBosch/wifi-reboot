@@ -74,6 +74,16 @@ class Wired(unittest.TestCase):
                 ({"system": None}, True, None)):
             self.assertIs(wifi_reboot.has_wired(status, is_router), wanted)
 
+    def test_check_has_only_points_that_answer(self):
+        def ap(i):
+            return {"id": i, "accessPointProperties": {"ipAddress": i}}
+
+        pages = {"A": {"system": {"uptime": 60, "lan0Link": True}, "wan": {}},
+                 "B": {}, "C": {"system": None}, "D": {"system": {}}}
+        with mock.patch.object(wifi_reboot, "status_page", pages.get):
+            self.assertEqual(wifi_reboot.check_points([*map(ap, pages), {"id": "E"}]),
+                             {"A": (60, True), "D": (None, None)})
+
 
 if __name__ == "__main__":
     unittest.main()

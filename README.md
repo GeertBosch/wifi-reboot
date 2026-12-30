@@ -91,6 +91,13 @@ The rating of the internet connection is not Google's. It comes from the last in
 
 A device whose internet access is paused, here or in Google Home, shows `paused` instead of its download rate. Select it to see until when, if the pause has an end.
 
+While the Mac is on the same network, `top` asks every point for its status page each 5 seconds, and colors the name of a point that needs attention:
+
+- **Red**: the point is down. It hasn't answered for about 15 seconds, while other points do.
+- **Yellow**: the point started less than 30 minutes ago, so Google's list of the devices on it [may be wrong](#google-data). It isn't yellow for a device whose speed was tested there since the point started, with `t` or in Google Home: only the point that a device is really on can test it.
+
+The details of a device also show how long its point has been up, such as `Master Bedroom · 5m uptime`. A measured speed is yellow if the point has restarted since that test.
+
 | Key | What it does |
 | --- | --- |
 | `↑` `↓` | Select a device or the internet connection |
@@ -120,11 +127,13 @@ Where the histograms are too narrow for one bar per column, they fit two, with c
 
 Sorting by rating puts the weakest connection first. Sorting by rate or total adds download and upload. Columns that aren't on screen, because the window is narrow or the range is live, are skipped.
 
+#### Google data
+
 What Google's figures do and don't show:
 
 - **Internet traffic only**: the history leaves out transfers between devices at home.
 - **Wired devices are on an unknown point**: Google reports the main router for all of them, even those wired to another point. `top` and `monitor` therefore show their point as `unknown`, `r` doesn't work on them, and the number of devices per point leaves them out.
-- **The point can be out of date**: after a point restarts, its devices move to others, but Google may keep listing them on the old point; we saw this last for at least 14 minutes. `top` then shows the wrong point, `r` would restart the wrong one, and `t` fails for the device because "Google stored no new result". For this Mac, `ping` gives a hint: the point it is really on usually has the lowest median. Turning the device's Wi-Fi off and on may help.
+- **The point can be out of date**: after a point restarts, its devices move to others, but Google may keep listing them on the old point. Normal hand-offs show up within seconds, but after three restarts the old entries stayed for about 2, 9 and more than 14 minutes. They may only clear when a device joins that point again. `top` then shows the wrong point, `r` would restart the wrong one, and `t` fails for the device because "Google stored no new result". For this Mac, `ping` gives a hint: the point it is really on usually has the lowest median. Turning the device's Wi-Fi off and on may help.
 - **No usage per point**: Google doesn't report it, so `top` only shows which point each device is on.
 - **The last hour is late**: it ends about 10 minutes ago. Google also spreads usage over blocks of about 5 minutes, so short bursts look lower and wider.
 - **Ranges may disagree**: Google counts 24h and 30d separately, so the newest day in 30d can differ from the 24h total. If a device is listed twice, its usage can be split differently too.

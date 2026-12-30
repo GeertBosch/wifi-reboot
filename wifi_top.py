@@ -21,7 +21,7 @@ SPAN = {"1h": 3600, "24h": 86400, "30d": 30 * 86400}
 PER = {"1h": "minute", "24h": "hour", "30d": "day"}
 PER_SECONDS = {"1h": 60, "24h": 3600, "30d": 86400}
 INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600,  # seconds between fetches
-            "speeds": 60, "speed test": 60, "device speeds": 60, "wired": 60}
+            "speeds": 60, "speed test": 60, "device speeds": 60, "points": 5}
 SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to right
 MAX_SAMPLES = 720
 SORT_SECONDS = 30
@@ -31,6 +31,8 @@ QUARTERS = (" ▗▐", "▖▄▟", "▌▙█")  # by the height of the left an
 BARS = {"live": 60, "1h": 60, "24h": 24, "30d": 30}  # bars that should fit in a chart
 AXIS = 11  # columns left of the bars
 PANEL_MIN, PANEL_MAX = 28, 40  # width of the details beside the charts
+MISSES = 3  # failed checks in a row before a point counts as down; busy ones can miss one
+RECENT_BOOT = 1800  # seconds; Google can list devices on the wrong point for this long
 LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
 WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
@@ -61,6 +63,11 @@ HELP = (
     "",
     "Instead of a rate, paused marks a device whose internet access is paused, here or in "
     "Google Home. A pause started here lasts until you unpause the device.",
+    "",
+    "A point in red is down: it hasn't answered this Mac for about 15 seconds. One in yellow "
+    "started less than 30 minutes ago; Google can then still list devices on the wrong point. "
+    "It isn't yellow for a device that was tested there since, as that proves it is right. "
+    "A speed in yellow was measured before the point last started.",
     "",
     "Rates are bits per second (k = 1,000, M = 1,000,000). Totals are bytes, decimal.",
     "",
@@ -401,6 +408,8 @@ class State:
         self.device_speeds = {}  # speed tests by station id
         self.speed_test = None  # the last internet speed test, if there is any
         self.wired = {}  # point id -> is something plugged into it? Only those known
+        self.booted = {}  # point id -> when it started, for those that ever answered
+        self.missed = {}  # point id -> how many checks in a row it didn't answer
         self.macs = {}  # (station id, IP) -> (MAC, vendor), ("", "") if not found
         self.looked_up = {}  # (station id, IP) -> when
         self.history = {}
@@ -459,30 +468,68 @@ class State:
             self.updated["speed test"] = now
             self.errors.pop("speed test", None)
 
-    def set_wired(self, found, now):
+    def set_points(self, found, now):
+        """Store a check of the points: {id: (uptime, is something plugged in?)}.
+
+        It has only the points that answered; either value can be None if not known.
+        """
         with self.lock:
-            self.wired.update(found)  # a point that didn't answer keeps its last state
-            self.updated["wired"] = now
-            self.errors.pop("wired", None)
+            for i in self.points:
+                self.missed[i] = 0 if i in found else self.missed.get(i, 0) + 1
+            for i, (uptime, wired) in found.items():
+                if uptime is not None:
+                    self.booted[i] = now - uptime
+                if wired is not None:
+                    self.wired[i] = wired
+            self.updated["points"] = now
+            self.errors.pop("points", None)
+
+    def point_status(self, point, now):
+        """(text, style): how long a point has been up, or that it is down; "" if not known."""
+        if point not in self.missed or min(self.missed.values()) >= MISSES:
+            return "", ""  # if none of them answers, this Mac is probably elsewhere
+        if self.missed[point] >= MISSES:
+            return "down", "weak"
+        if point not in self.booted:
+            return "", ""
+        up = now - self.booted[point]
+        return age(up), "ok" if up < RECENT_BOOT else ""
+
+    def device_point_status(self, station, point, now):
+        """The status of the point a device is on, given their ids.
+
+        It doesn't stand out if the device was tested there since the point started: only
+        the point that a device is really on can test it.
+        """
+        text, style = self.point_status(point, now)
+        tested_on, _, t = self.device_speeds.get(station, (None, 0, 0))
+        if style == "ok" and tested_on == point and not self.tested_style(point, t):
+            style = ""
+        return text, style
+
+    def tested_style(self, point, t):
+        """The style for a speed test of a point; it stands out if the point restarted since."""
+        return "ok" if t < self.booted.get(point, 0) else ""
 
     def to_router(self, point, now):
-        """(speed, age) of a point's last mesh speed test, as text."""
+        """(speed, age, style) of a point's last mesh speed test."""
         if point == self.router:
-            return "(router)", ""
+            return "(router)", "", ""
         if self.speeds is None:
-            return "…", ""
+            return "…", "", ""
         if point not in self.speeds:
-            return "untested", ""
+            return "untested", "", ""
         bps, t = self.speeds[point]
-        return f"{bps / 1e6:.0f} Mbps", age(now - t)
+        return f"{bps / 1e6:.0f} Mbps", age(now - t), self.tested_style(point, t)
 
     def to_device(self, station, now):
-        """The last speed test between a device and the point it is on now, as text."""
+        """(text, style) of the last speed test between a device and the point it is on now."""
         point, bps, t = self.device_speeds.get(station["id"], (None, 0, 0))
         if not bps or point != point_id(station):  # it says nothing about another point
-            return ""
+            return "", ""
         mbps = bps / 1e6
-        return f"{mbps:.{0 if mbps >= 9.95 else 1}f} Mbps · {age(now - t)} ago"
+        return (f"{mbps:.{0 if mbps >= 9.95 else 1}f} Mbps · {age(now - t)} ago",
+                self.tested_style(point, t))
 
     def set_history(self, rng, response, now):
         parsed = parse_history(response, SPAN[rng])
@@ -572,6 +619,7 @@ class State:
                 continue
             point = point_label(s, self.points) if online else "offline"
             row = {"id": i, "name": self.label(self.name, s), "point": clean(point),
+                   "on": point_id(s) if online else None,
                    "rating": self.rating(s) if online else ("", ""), "online": online,
                    "paused": online and bool(paused(s, 0)),
                    "now": latest.get(i, (0, 0)), "total": used, "recent": recent.get(i, 0)}
@@ -817,13 +865,12 @@ def columns(width, rng):
 def table_row(c, marker, name, point, rated, cells, style=""):
     """One line of the table.
 
-    rated is a (text, style); cells are the ↓ now, ↑ now, ↓ total and ↑ total texts.
+    point and rated are a (text, style); cells are the ↓ now, ↑ now, ↓ total and ↑ total texts.
     "paused" as a cell stands out.
     """
-    head = marker + pad(name, c["name"] - 1) + " "
+    out = [(marker + pad(name, c["name"] - 1) + " ", style)]
     if c["point"]:
-        head += pad(point, c["point"] - 1) + " "
-    out = [(head, style)]
+        out.append((pad(point[0], c["point"] - 1) + " ", style or point[1]))
     if c["rating"]:
         out.append((pad(rated[0], c["rating"]), style or rated[1]))
     for n, text in enumerate(cells):
@@ -996,18 +1043,31 @@ def device_details(state, station, online, width, now):
         device.append((f" · {link}" if rated else link, ""))
         link = ""
     point_name = clean(point_label(station, state.points)) if online else ""
-    speed, tested = state.to_router(point, now) if online and point and point != state.router else ("", "")
+    status, status_style = (state.device_point_status(station["id"], point, now) if online
+                            else ("", ""))
+    if status:
+        room = width - 10
+        note = "down" if status == "down" else f"{status} uptime"
+        room -= 3  # for the dot
+        if status != "down" and text_width(point_name + note) > room:
+            note = f"up {status}"
+        if text_width(point_name + note) > room:
+            point_name = pad(point_name, room - text_width(note))
+    else:
+        note = ""
+    speed, tested, speed_style = (state.to_router(point, now) if online and point
+                                  and point != state.router else ("", "", ""))
     if tested:
         speed += f" · {tested} ago"
-    to_device = state.to_device(station, now) if online else ""
+    to_device = state.to_device(station, now) if online else ("", "")
     streams = number(station, "numberOfRxSpatialStream")
     fields = [("status", [(paused(station, now), "ok") if online else ("offline", "")]),
               ("last seen", [("" if online else last_seen(station), "")]),
               ("device", device),
               ("link", [(link, "")]),
-              ("point", [(point_name, "")]),
-              ("to device", [(to_device, "")]),
-              ("to router", [(speed, "")]),
+              ("point", [(point_name + (" · " if note else ""), ""), (note, status_style)]),
+              ("to device", [to_device]),
+              ("to router", [(speed, speed_style)]),
               ("IP", [(ip, "")]),
               ("MAC", [(mac, "")]),
               ("vendor", [(clean(vendor) or known("curatedOuiName"), "")]),
@@ -1046,13 +1106,14 @@ def point_details(state, width, height, now):
         if s.get("connected"):
             counts[point_id(s)] = counts.get(point_id(s), 0) + 1
     for i in state.ordered_points():
-        speed, tested = state.to_router(i, now)
+        speed, tested, speed_style = state.to_router(i, now)
         count = str(counts.get(i, 0))
         if not state.samples:
             count = "…"
         plug = "+wired" if state.wired.get(i) else ""
-        out.append([(pad(clean(state.points[i]), left - 1 - len(speed)) + " " + speed
-                     + pad(tested, aged, True) + f"{count:>3}{plug}", "")])
+        out.append([(pad(clean(state.points[i]), left - 1 - len(speed)) + " ",
+                     state.point_status(i, now)[1]),
+                    (speed + pad(tested, aged, True), speed_style), (f"{count:>3}{plug}", "")])
     if len(out) > height:
         out[height - 1:] = [[(f"and {len(out) - height + 1} more", "dim")]]
     return out
@@ -1218,7 +1279,7 @@ def main_frame(state, width, height, now):
     if mark == "name":
         unit = next((t for t in (f"name▴ · {unit}", "name▴ · bit/s")
                      if len(t) < c["name"]), "name▴")
-    heading = table_row(c, "  ", unit, "point" + ("▴" if mark == "point" else ""),
+    heading = table_row(c, "  ", unit, ("point" + ("▴" if mark == "point" else ""), ""),
                         ("rating" + ("▴" if mark == "rating" else ""), ""), titles, "bold")
 
     net = state.samples[-1]["net"] if state.samples else None
@@ -1229,7 +1290,7 @@ def main_frame(state, width, height, now):
     else:
         cells += [amount(n) for n in total(history["wan"])] if history else ["…", "…"]
     up = "online" if net and "live" not in state.errors else ""
-    internet = table_row(c, "▶ " if at == 0 else "  ", "Internet", up,
+    internet = table_row(c, "▶ " if at == 0 else "  ", "Internet", (up, ""),
                          internet_rating(state.speed_test), cells,
                          "sel" if at == 0 else "")
 
@@ -1251,7 +1312,9 @@ def main_frame(state, width, height, now):
         cells += ["", ""] if live else (
             [amount(v) for v in row["total"]] if history else ["…", "…"])
         style = "sel" if n == at else "" if row["online"] else "dim"
-        out.append(boxed(table_row(c, "▶ " if n == at else "  ", row["name"], row["point"],
+        out.append(boxed(table_row(c, "▶ " if n == at else "  ", row["name"],
+                                   (row["point"],
+                                    state.device_point_status(row["id"], row["on"], now)[1]),
                                    row["rating"], cells, style), width))
     empty = "no device matches" if state.filter else "no devices"
     if not loaded:
@@ -1299,8 +1362,8 @@ def worker(state, rng, fetch, errors, stop):
                 state.set_device_speeds(fetch(), time.time())
             elif rng == "speed test":
                 state.set_speed_test(fetch(), time.time())
-            elif rng == "wired":
-                state.set_wired(fetch(), time.time())
+            elif rng == "points":
+                state.set_points(fetch(), time.time())
             else:
                 state.set_history(rng, fetch(rng), time.time())
         except Exception as e:
@@ -1460,7 +1523,7 @@ def avoid_repeat():
 
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
-        fetch_speeds=None, restart=None, pause=None, is_self=None, fetch_wired=None,
+        fetch_speeds=None, restart=None, pause=None, is_self=None, check_points=None,
         fetch_speed_test=None, measure=None, fetch_device_speeds=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
@@ -1468,7 +1531,8 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     the given id, waits until it is back and returns a message. pause does the same for
     pausing a device, given its id and True, or unpausing it, given False.
     is_self tells whether a station is this computer, which can't be paused.
-    fetch_wired returns {point id: is something plugged into it?}.
+    check_points returns {point id: (uptime in seconds, is something plugged into it?)} for
+    the points that answer.
     measure runs a speed test and waits for it: between the main router and the point with
     the given id, between the device with that id and its point, or of the internet
     connection if it is None. The results come from fetch_speeds, fetch_device_speeds and
@@ -1497,8 +1561,8 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
         fetches["device speeds"] = fetch_device_speeds
     if fetch_speed_test:
         fetches["speed test"] = fetch_speed_test
-    if fetch_wired:
-        fetches["wired"] = fetch_wired
+    if check_points:
+        fetches["points"] = check_points
     if measure:
         state.test = lambda targets: threading.Thread(
             target=test_worker, args=(state, targets, measure, fetches, errors), daemon=True).start()

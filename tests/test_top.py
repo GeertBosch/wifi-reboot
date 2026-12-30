@@ -669,8 +669,8 @@ class Drawing(unittest.TestCase):
         counts = text(top.point_details(state, 36, 10, BASE))
         self.assertRegex(counts, r"Attic .* 0\n")
         self.assertRegex(counts, r"Greenhouse .* 1")
-        state.set_wired({"ap1": True, "ap2": False}, BASE)
-        state.set_wired({}, BASE)  # no answer: keep what is known
+        state.set_points({"ap1": (9000, True), "ap2": (9000, False)}, BASE)
+        state.set_points({"ap1": (9000, None)}, BASE)  # no answer: keep what is known
         for width in range(top.PANEL_MIN, top.PANEL_MAX + 1):
             lines = [text([x]) for x in top.point_details(state, width, 10, BASE)]
             self.assertTrue(lines[1].endswith("  0+wired"), lines[1])
@@ -762,7 +762,7 @@ before = attrs()
 wifi_top.run(fetch_live, fetch_history, {"p": "Attic"}, lambda s: "kettle \\U0001F3AE",
              lambda s: "wired", (OSError,), restart=lambda point: "QUUX", pause=lambda i, on: "ZYGOTE",
              router="p", fetch_speeds=dict, fetch_speed_test=dict, measure=lambda point: [1, 1],
-             fetch_device_speeds=dict)
+             fetch_device_speeds=dict, check_points=lambda: {"p": (300, None)})
 print("RESTORED" if attrs() == before else "CHANGED", flush=True)
 """
 
@@ -822,6 +822,71 @@ class Terminal:
             self.process.send_signal(signal.SIGKILL)
             self.process.wait()
         os.close(self.master)
+
+
+class PointStatus(unittest.TestCase):
+    def setUp(self):
+        self.state = top.State(POINTS, name_of, link_of, "ap1")
+        self.state.add_live(live((station("a", "ap2"), 1, 1)), BASE)
+        self.state.set_history("1h", history([(60, 5, 5)]), BASE)
+
+    def styles(self, wanted, width=100):
+        """The styles in which a text is on screen, from top to bottom."""
+        return [style for line in top.frame(self.state, width, 34, BASE)
+                for text_, style in line if wanted in text_]
+
+    def test_down_only_after_several_misses(self):
+        answer = {"ap1": (9000, None)}
+        self.state.set_points({**answer, "ap2": (9000, None)}, BASE)
+        for wanted in (("2h", ""), ("2h", ""), ("down", "weak"), ("down", "weak")):
+            self.state.set_points(answer, BASE)
+            self.assertEqual(self.state.point_status("ap2", BASE), wanted)
+        self.assertEqual(self.styles("Greenhouse"), ["weak", "weak"])  # the list and the points
+        self.state.selected = "a"
+        self.assertIn("Greenhouse · down", text(top.frame(self.state, 100, 34, BASE)))
+        self.assertIn([("point     ", "dim"), ("Greenhouse · ", ""), ("down", "weak")],
+                      top.details(self.state, 40, 11, BASE))
+        self.state.set_points({**answer, "ap2": (60, None)}, BASE)  # it is back
+        self.assertEqual(self.state.point_status("ap2", BASE), ("60s", "ok"))
+
+    def test_not_known_away_from_the_network(self):
+        self.assertEqual(self.state.point_status("ap2", BASE), ("", ""))
+        self.state.set_points({"ap1": (9000, None), "ap2": (60, None)}, BASE)
+        for _ in range(top.MISSES):
+            self.state.set_points({}, BASE)
+        for point in ("ap1", "ap2", "gone", None):
+            self.assertEqual(self.state.point_status(point, BASE), ("", ""))
+        self.assertEqual(self.styles("Greenhouse"), ["", ""])
+
+    def test_recent_start_and_older_tests(self):
+        def result(i, ago):
+            return {i: "ap2", "timestamp": stamp(BASE - ago), "receiveSpeedBps": "90000000"}
+
+        self.state.set_device_speeds({"stationResults": [
+            {**result("apId", 400), "stationId": "a", "throughputBps": "526000000"}]}, BASE)
+        self.state.set_speeds({"speedTestResults": [result("clientApId", 200)]}, BASE)
+        # The point stands out for the device until a test shows that it is really there.
+        for uptime, point, on, device, router in (
+                (300, "ok", "ok", "ok", ""), (100, "ok", "ok", "ok", "ok"),
+                (1799, "ok", "", "", ""), (1800, "", "", "", "")):
+            self.state.set_points({"ap1": (9000, None), "ap2": (uptime, None)}, BASE)
+            self.state.selected = None
+            self.assertEqual(self.styles("Greenhouse"), [on, point])
+            self.assertEqual(self.styles("90 Mbps"), [router])
+            self.state.selected = "a"
+            self.assertEqual(self.styles(" uptime"), [on])
+            self.assertEqual(self.styles("526 Mbps"), [device])
+            self.assertEqual(self.styles("90 Mbps"), [router])
+        for ap, tested, missed, wanted in (("ap2", 50, 0, ""), ("ap1", 50, 0, "ok"),
+                                           ("ap2", 70, 0, "ok"), ("ap2", 50, 3, "weak")):
+            self.state.booted["ap2"], self.state.missed["ap2"] = BASE - 60, missed
+            self.state.device_speeds = {"a": (ap, 5e6, BASE - tested)}
+            self.assertEqual(self.state.device_point_status("a", "ap2", BASE)[1], wanted)
+        self.state.set_points({"ap1": (9000, None), "ap2": (1800, None)}, BASE)
+        self.assertIn("Greenhouse · 30m uptime", text(top.frame(self.state, 100, 34, BASE)))
+        self.state.points = {**POINTS, "ap2": "Greenhouse at the back"}
+        for width in range(76, 101):  # the name gives way to the uptime
+            self.assertRegex(text(top.frame(self.state, width, 34, BASE)), r"point +Green.*… · up 30m +│")
 
 
 class SpeedTests(unittest.TestCase):
@@ -913,7 +978,7 @@ class SpeedTests(unittest.TestCase):
                 ([result(600, "9960000"), result(900, "5")], "10 Mbps · 10m ago"),
                 ([result(600, "23160778"), result(60, "-8")], "23 Mbps · 10m ago")):
             self.state.set_device_speeds({"stationResults": results}, BASE)
-            self.assertEqual(self.state.to_device(a, BASE), wanted)
+            self.assertEqual(self.state.to_device(a, BASE), (wanted, ""))
         with self.assertRaises(ValueError):
             self.state.set_device_speeds([], BASE)
 
@@ -991,6 +1056,7 @@ class InATerminal(unittest.TestCase):
         t.expect("testdone")
         t.send(b"\x1bOB")
         t.expect("kettle🎮·perminute")
+        t.expect("Attic·5muptime")
         t.send(b"r")
         t.expect("RestartAttic?")
         t.send(b"y")

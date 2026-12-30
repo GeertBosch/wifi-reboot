@@ -167,14 +167,14 @@ def has_wired(page, is_router):
         return None
 
 
-def wired_points(aps):
-    """{point id: is something plugged into it?} for the points that answer."""
+def check_points(aps):
+    """{point id: (uptime in seconds, is something plugged into it?)} for those that answer."""
     ips = {ap["id"]: ap.get("accessPointProperties", {}).get("ipAddress") for ap in aps}
     aps = [ap for ap in aps if ips[ap["id"]]]
     with ThreadPoolExecutor(max(1, len(aps))) as pool:
         pages = pool.map(lambda ap: status_page(ips[ap["id"]]), aps)
-        found = {ap["id"]: has_wired(page, is_main_router(ap)) for ap, page in zip(aps, pages)}
-    return {i: wired for i, wired in found.items() if wired is not None}
+        return {ap["id"]: (page["system"].get("uptime"), has_wired(page, is_main_router(ap)))
+                for ap, page in zip(aps, pages) if isinstance(page.get("system"), dict)}
 
 
 def router_uptime():
@@ -871,7 +871,7 @@ def cmd_top(_):
                      router, lookup, source.speeds,
                      lambda point: restart_point(by_id[point], source.call),
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
-                     lambda: wired_points(aps), source.speed_test, measure,
+                     lambda: check_points(aps), source.speed_test, measure,
                      source.device_speeds)
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
