@@ -1447,6 +1447,8 @@ def test_worker(state, targets, measure, refresh, errors):
                 state.set_speeds(refresh["speeds"](), time.time())
         except Exception:
             pass  # the regular fetch tries again within a minute, and shows any error
+        if problem and target is not None and target not in state.points:
+            break  # the device is probably on another point than the one that is next
     state.tests_ended(f"failed: {', '.join(failed)}" if failed
                       else "tests done" if len(targets) > 1 else "test done")
 

@@ -994,6 +994,20 @@ class SpeedTests(unittest.TestCase):
         self.state.press("t")
         self.assertEqual(self.started[1:], [["bb"]])
 
+    def test_a_failed_device_test_skips_its_point(self):
+        def measure(target):
+            tested.append(target)
+            raise OSError("no new result")
+
+        tested = []
+        self.state.testing = True
+        top.test_worker(self.state, ["a", "ap2"], measure,
+                        {"speeds": dict, "device speeds": dict}, (OSError,))
+        self.assertEqual(tested, ["a"])
+        self.assertFalse(self.state.testing)
+        self.assertEqual(self.label(time.time()), "failed: toaster-a")
+        self.assertIn("no new result", self.state.notice[0])
+
     def test_device_speeds(self):
         def result(ago, bps, i="a", ap="ap2"):
             return {"stationId": i, "apId": ap, "timestamp": stamp(BASE - ago),
