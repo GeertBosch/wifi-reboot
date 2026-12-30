@@ -36,7 +36,7 @@ class RepeatTest(unittest.TestCase):
             os.close(slave)
             try:
                 output, end = b"", time.monotonic() + 10
-                while b"quit" not in output and time.monotonic() < end:
+                while b"restart" not in output and time.monotonic() < end:
                     if select.select([master], [], [], 0.1)[0]:
                         output += os.read(master, 65536)
                 os.write(master, b"q")

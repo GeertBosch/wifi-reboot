@@ -69,7 +69,7 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 ## Watching usage
 
-`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you pause a device with `p` or restart a point with `r`. Rates are in bits per second, totals in bytes. The rate shown with the busiest minute, hour or day is the average over that period, so short peaks were higher; it is left out where there is no room.
+`top` lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you pause a device with `p` or restart a point with `r`; `t` runs speed tests. Rates are in bits per second, totals in bytes. The rate shown with the busiest minute, hour or day is the average over that period, so short peaks were higher; it is left out where there is no room.
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Wired devices have no rating and show `wired`.
 
@@ -83,6 +83,7 @@ A device whose internet access is paused, here or in Google Home, shows `paused`
 | `/` | Filter by device name, point or IP address |
 | `p` | Pause the selected device, or unpause it, after you confirm with `y` |
 | `r` | Restart the point the selected device is on, after you confirm with `y` |
+| `t` | Test the speed between the main router and the point the selected device is on; with Internet selected, test the internet connection and every point |
 | `?` | Help |
 | `q` | Quit |
 
@@ -91,7 +92,9 @@ In a window of at least 76 columns and 16 lines, the details are next to the his
 - **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
 - **For the internet connection**: the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
-The speeds to the main router come from the last `./wifi-reboot speed --mesh` or `--point`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` never runs a test itself, but shows new results within about a minute.
+The speeds to the main router come from the last `./wifi-reboot speed --mesh` or `--point`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` shows new results within about a minute.
+
+With Internet selected, `t` runs the same tests as `./wifi-reboot speed`, one at a time, while `top` keeps working. The border below the details shows which test is running, and each result appears as soon as it is in. The [notes about `speed`](#measuring-speed) apply here too: the internet test can transfer a gigabyte or more. With a device selected, `t` tests only the point that device is on, which takes about 15 seconds. That doesn't work for wired devices and devices on the main router itself. Quitting `top` skips the tests that have not started yet.
 
 Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network.
 

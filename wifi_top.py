@@ -36,10 +36,12 @@ WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
 RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> style, worst first
 KEYS = ("↑↓ select  ←→ range  s sort  / find  p pause  r restart  ? help  q quit",
-        "↑↓ select  ←→ range  s sort  / find  ? help  q quit",
+        "↑↓ ←→  s sort  / find  p pause  r restart  ? help  q quit",
+        "s sort  / find  p pause  r restart  ? help  q quit",
+        "s sort  / find  p pause  r restart  ? q",
         "↑↓ ←→ s / p r  ? help  q quit")  # the first that fits
 NOT_SELF = "Can't pause this Mac from here; use Google Home"
-NOTICE_SECONDS = 30  # how long the result of a restart or pause stays on screen
+NOTICE_SECONDS = 30  # how long the result of a restart, pause or test stays on screen
 HELP = (
     "↑ ↓ or k j       select      PgUp PgDn Home End",
     "← →              change range: live, 1h, 24h, 30d",
@@ -47,6 +49,9 @@ HELP = (
     "/                filter by name, point or IP; Enter keeps, Esc clears",
     "p                pause or unpause the internet access of the device; asks first",
     "r                restart the point of the selected device; asks first",
+    "t                test the speed between the main router and the point of the selected "
+    "device; with Internet selected, test the internet connection and every point, which "
+    "takes a few minutes and briefly uses the full connection",
     "?                close this help",
     "q or Ctrl-C      quit",
     "",
@@ -390,6 +395,10 @@ class State:
         self.restarting = None  # id of the point being restarted
         self.pausing = ""  # what is being done, such as "Pausing toaster"
         self.notice = ("", 0)  # text, and when it goes away
+        self.test = None  # function that starts speed tests, given what test_targets returns
+        self.testing = False
+        self.test_status = ("", 0)  # text, and when it goes away
+        self.panel = False  # is there room for the details beside the charts?
 
     def add_live(self, response, now):
         sample, stations = parse_live(response, now)
@@ -583,6 +592,8 @@ class State:
                 self.ask_pause()
             elif key == "r":
                 self.ask_restart()
+            elif key == "t":
+                self.start_test()
             elif key == "?":
                 self.help, self.help_top = True, 0
             elif key == "esc":
@@ -628,6 +639,55 @@ class State:
         else:
             self.confirm = ("unpause" if paused(station, 0) else "pause", station["id"],
                             self.label(self.name, station))
+
+    def test_targets(self):
+        """What t tests: (ids of points, with None for the internet; why there are none)."""
+        if self.selected is None:
+            others = [i for i in self.ordered_points() if i != self.router]
+            return [None, *(others if self.router else [])], ""
+        station, online = self.stations().get(self.selected, (None, False))
+        if not station or not online:
+            return [], "This device is offline, so it is on no point"
+        point = point_id(station)
+        if station.get("connectionType") == "WIRED":
+            return [], "Google doesn't say which point a wired device is on"
+        if point not in self.points or not self.router:
+            return [], "Google doesn't say which point this device is on"
+        if point == self.router:
+            return [], "This device is on the main router; select Internet to test that"
+        return [point], ""
+
+    def start_test(self):
+        """Handle t: test the speeds that belong to the selection."""
+        targets, problem = self.test_targets()
+        if not self.test:
+            self.tell("Speed tests are not available")
+        elif self.testing:
+            self.tell("Still testing speeds")
+        elif self.restarting:
+            self.tell(f"Still restarting {clean(self.points[self.restarting])}")
+        elif not targets:
+            self.tell(problem)
+        elif not self.panel:
+            self.tell("Enlarge the window first, to see the speeds")
+        else:
+            self.testing = True
+            self.notice = ("", 0)
+            self.set_test_status("starting tests…")
+            self.test(targets)
+
+    def set_test_status(self, text, until=math.inf):
+        with self.lock:
+            self.test_status = (clean(text), until)
+
+    def tests_ended(self, message, now=None):
+        with self.lock:
+            self.testing = False
+            self.set_test_status(message, (time.time() if now is None else now) + NOTICE_SECONDS)
+
+    def ordered_points(self):
+        """The ids of the points: the main router, then the others by name."""
+        return sorted(self.points, key=lambda i: (i != self.router, self.points[i].casefold()))
 
     def press_confirm(self, key):
         """Only y goes ahead; every other key cancels and does nothing else."""
@@ -942,8 +1002,7 @@ def point_details(state, width, height, now):
     for s in state.live_stations.values():
         if s.get("connected"):
             counts[point_id(s)] = counts.get(point_id(s), 0) + 1
-    order = sorted(state.points, key=lambda i: (i != state.router, state.points[i].casefold()))
-    for i in order:
+    for i in state.ordered_points():
         speed, tested = state.to_router(i, now)
         count = str(counts.get(i, 0))
         if not state.samples:
@@ -1010,7 +1069,13 @@ def question(state, room):
     return "Restart " + pad(name, max(1, room - 8 - len(ending))).rstrip() + ending
 
 
+def keys_room(state, width):
+    """Width for the keys in the bottom border: up to the details, if those are shown."""
+    return width - 4 - panel_width(width) - 4 if state.panel else width - 6
+
+
 def footer(state, width, now):
+    """What the bottom border says."""
     room = width - 6
     if state.confirm:
         return question(state, room)
@@ -1023,7 +1088,7 @@ def footer(state, width, now):
         if text:
             return text if text_width(text) <= room else pad(text, room)
     if not (state.typing or state.filter):
-        return next((k for k in KEYS if len(k) <= room), KEYS[-1])
+        return next((k for k in KEYS if len(k) <= keys_room(state, width)), KEYS[-1])
     hint = "Enter keep  Esc clear" if state.typing else "Esc clears"
     typed = clean(state.filter) + ("▏" if state.typing else "")
     room = width - 4 - 2 - len("filter: ")
@@ -1033,9 +1098,31 @@ def footer(state, width, now):
     return f"{text}  {hint}" if text_width(f"{text}  {hint}") <= width - 6 else text
 
 
+def test_label(state, now):
+    """How the speed tests are going, or else the key that starts them, if it can."""
+    text, until = state.test_status
+    if now < until:
+        return text
+    return "t test" if state.test and not state.testing and state.test_targets()[0] else ""
+
+
 def last_line(state, width, now):
-    [(text, _)] = rule(width, "└", "┘", footer(state, width, now))
-    return [(text, "sel" if state.confirm else "")]
+    text = footer(state, width, now)
+    [(line, _)] = rule(width, "└", "┘", text)
+    # The label goes below the details, as t replaces the possibly old speeds in there.
+    label = test_label(state, now) if state.panel and not state.confirm else ""
+    room = keys_room(state, width)
+    if text_width(text) > room and label not in ("", "t test") and not (state.typing or state.filter):
+        text = pad(text, room)  # a message gives way to the status of a test, but not to a key
+    if label and text_width(text) <= room:
+        panel = panel_width(width)
+        if text_width(label) > panel - 2:
+            label = pad(label, panel - 2)
+        column = width - 4 - panel  # of the line left of the details
+        start = f"└─ {text} " if text else "└"
+        start += "─" * (column - text_width(start)) + f"┴─ {label} "
+        line = start + "─" * (width - 1 - text_width(start)) + "┘"
+    return [(line, "sel" if state.confirm else "")]
 
 
 def help_frame(state, width, height):
@@ -1073,6 +1160,7 @@ def main_frame(state, width, height, now):
     at = state.resolve(rows)
     visible, chart_rows = split(height)
     state.page = visible
+    state.panel = bool(chart_rows and panel_width(width))
     if at == 0:
         state.scroll = 0
     else:
@@ -1211,6 +1299,32 @@ def pause_worker(state, station, on, pause, errors):
     state.pause_ended(outcome("Pause" if on else "Unpause", lambda: pause(station, on), errors))
 
 
+def test_worker(state, targets, measure, refresh, errors):
+    """Run speed tests one at a time, as simultaneous ones would compete.
+
+    targets has the ids of the points to test, with None for the internet connection.
+    refresh has a function for each part of the state that fetches its new results.
+    """
+    failed = []
+    for n, point in enumerate(targets, 1):
+        name = "internet" if point is None else clean(state.points[point])
+        count = f"{n}/{len(targets)}: " if len(targets) > 1 else ""
+        state.set_test_status(f"testing {count}{name}…")
+        problem = outcome(f"Testing {name}", lambda: measure(point) and None, errors)
+        if problem:
+            failed.append(name)
+            state.tell(problem)
+        try:
+            if point is None:
+                state.set_speed_test(refresh["speed test"](), time.time())
+            else:
+                state.set_speeds(refresh["speeds"](), time.time())
+        except Exception:
+            pass  # the regular fetch tries again within a minute, and shows any error
+    state.tests_ended(f"failed: {', '.join(failed)}" if failed
+                      else "tests done" if len(targets) > 1 else "test done")
+
+
 def styles():
     out = {"": 0, "bold": curses.A_BOLD, "sel": curses.A_REVERSE, "dim": curses.A_DIM,
            "down": 0, "up": 0, "great": 0, "ok": 0, "weak": curses.A_BOLD}
@@ -1293,7 +1407,7 @@ def avoid_repeat():
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
         fetch_speeds=None, restart=None, pause=None, is_self=None, fetch_wired=None,
-        fetch_speed_test=None):
+        fetch_speed_test=None, measure=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
@@ -1301,6 +1415,9 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     pausing a device, given its id and True, or unpausing it, given False.
     is_self tells whether a station is this computer, which can't be paused.
     fetch_wired returns {point id: is something plugged into it?}.
+    measure runs a speed test and waits for it: between the main router and the point with
+    the given id, or of the internet connection if that is None. The results come from
+    fetch_speeds and fetch_speed_test, which it needs.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1325,6 +1442,9 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
         fetches["speed test"] = fetch_speed_test
     if fetch_wired:
         fetches["wired"] = fetch_wired
+    if measure:
+        state.test = lambda targets: threading.Thread(
+            target=test_worker, args=(state, targets, measure, fetches, errors), daemon=True).start()
     for rng, fetch in fetches.items():
         threading.Thread(target=worker, args=(state, rng, fetch, errors, stop),
                          daemon=True).start()

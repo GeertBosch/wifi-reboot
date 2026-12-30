@@ -746,7 +746,8 @@ if sys.argv[2] == "block":
     fetch_live = lambda: time.sleep(60)
 before = attrs()
 wifi_top.run(fetch_live, fetch_history, {"p": "Attic"}, lambda s: "kettle \\U0001F3AE",
-             lambda s: "wired", (OSError,), restart=lambda point: "QUUX", pause=lambda i, on: "ZYGOTE")
+             lambda s: "wired", (OSError,), restart=lambda point: "QUUX", pause=lambda i, on: "ZYGOTE",
+             router="p", fetch_speeds=dict, fetch_speed_test=dict, measure=lambda point: [1, 1])
 print("RESTORED" if attrs() == before else "CHANGED", flush=True)
 """
 
@@ -808,6 +809,127 @@ class Terminal:
         os.close(self.master)
 
 
+class SpeedTests(unittest.TestCase):
+    def setUp(self):
+        self.state = top.State({"ap1": "Zolder", "ap2": "Greenhouse", "ap3": "Barn"},
+                               name_of, link_of, "ap1")
+        self.state.add_live(live((station("a", "ap2"), 1, 1)), BASE)
+        self.started = []
+        self.state.test = self.started.append
+
+    def label(self, now=BASE, width=100):
+        """What the border says below the details."""
+        line = self.last_line(width, now)
+        return line.partition("┴─ ")[2].rstrip("─┘").strip()
+
+    def last_line(self, width=100, now=BASE):
+        line = text(top.frame(self.state, width, 34, now)[-1:])
+        self.assertEqual(len(line), width)
+        return line
+
+    def test_when_it_starts(self):
+        for width in range(66, 120):
+            above, last = text(top.frame(self.state, width, 34, BASE)).splitlines()[-9::8]
+            self.assertIn("p pause  r restart  ? ", last)
+            self.assertEqual("┴─ t test ─" in last, top.panel_width(width) > 0, last)
+            if "t test" in last:
+                self.assertEqual(last.index("┴"), above.rindex("│", 0, -1))
+        room = top.keys_room(self.state, 100)
+        for length in (room, room + 1):
+            self.state.tell("x" * length, BASE)
+            self.assertIn("x" * length, self.last_line(100))
+            self.assertEqual("t test" in self.last_line(100), length == room)
+        self.state.notice = ("", 0)
+        top.frame(self.state, 60, 20, BASE)
+        self.state.press("t")  # no room for the details
+        self.assertIn("Enlarge", self.state.notice[0])
+        top.frame(self.state, 100, 34, BASE)
+        self.state.restarting = "ap2"
+        self.state.press("t")
+        self.assertIn("Still restarting", self.state.notice[0])
+        self.assertEqual(self.started, [])
+        self.state.restarting = None
+        self.state.press("t")
+        self.assertEqual(self.label(), "starting tests…")
+        self.state.press("t")
+        self.assertIn("Still testing", self.state.notice[0])
+        self.assertEqual(self.started, [[None, "ap3", "ap2"]])
+
+    def test_a_device_tests_its_point(self):
+        devices = [station("a", "ap2"), station("bb", "ap1"), station("ccc", "gone"),
+                   {**station("dddd", "ap1"), "connectionType": "WIRED"},
+                   station("eeeee", "ap2", connected=False)]
+        self.state.add_live(live(*[(d, 1, 1) for d in devices]), BASE)
+        top.frame(self.state, 100, 34, BASE)
+        for selected, wanted in (("bb", "on the main router"), ("ccc", "which point this"),
+                                 ("dddd", "wired device"), ("eeeee", "offline")):
+            self.state.selected, self.state.notice = selected, ("", 0)
+            self.assertNotIn("t test", self.last_line())
+            self.state.press("t")
+            self.assertIn(wanted, self.state.notice[0])
+        self.assertEqual(self.started, [])
+        self.state.selected, self.state.notice = "a", ("", 0)
+        self.assertEqual(self.label(), "t test")
+        self.state.press("t")
+        self.assertEqual(self.started, [["ap2"]])
+        seen = []
+        top.test_worker(self.state, ["ap2"], lambda p: seen.append((p, self.label())),
+                        {"speeds": dict}, (OSError,))
+        self.assertEqual(seen, [("ap2", "testing Greenhouse…")])
+        self.assertEqual(self.label(time.time()), "test done")
+
+    def test_results_and_status_appear_as_they_arrive(self):
+        now, seen, results = int(time.time()), [], []
+
+        def measure(point):
+            screen = text(top.details(self.state, 40, 11, now))
+            seen.append((point, self.label(now), "↓800" in screen,
+                         "90 Mbps" in screen))
+            self.assertNotIn("testing", screen)
+            if point == "ap2":
+                raise OSError("aborted")
+            if point:
+                results.append({"clientApId": point, "timestamp": stamp(now),
+                                "receiveSpeedBps": "90000000"})
+            return [1]
+
+        refresh = {"speeds": lambda: {"speedTestResults": results},
+                   "speed test": lambda: {"speedTestResults": [
+                       {"timestamp": stamp(now), "receiveWanSpeedBps": "800000000",
+                        "transmitWanSpeedBps": "700000000"}]}}
+        self.state.testing = True
+        top.test_worker(self.state, [None, "ap3", "ap2"], measure, refresh, (OSError,))
+        self.assertEqual(seen, [(None, "testing 1/3: internet…", False, False),
+                                ("ap3", "testing 2/3: Barn…", True, False),
+                                ("ap2", "testing 3/3: Greenhouse…", True, True)])
+        self.assertFalse(self.state.testing)
+        self.assertEqual(self.label(now), "failed: Greenhouse")
+        self.assertEqual(self.state.notice[0], "Testing Greenhouse failed: aborted")
+        self.assertEqual(self.label(now + 99), "t test")
+
+    def test_failing_to_fetch_a_result_does_not_stop_the_tests(self):
+        def refuse():
+            raise OSError("offline")
+
+        points = []
+        top.test_worker(self.state, [None, "ap3", "ap2"], lambda p: points.append(p) or [1],
+                        {"speeds": refuse, "speed test": refuse}, (OSError,))
+        self.assertEqual(points, [None, "ap3", "ap2"])
+        self.assertEqual(self.label(time.time()), "tests done")
+
+    def test_status_beside_a_long_message(self):
+        self.state.set_test_status("failed: " + "Greenhouse, " * 9)
+        self.state.tell("x" * 200, BASE)
+        for width in (76, 90, 100, 120):  # last_line checks that it fits
+            line = self.last_line(width)
+            self.assertIn("xx… ", line)
+            self.assertRegex(line, r"┴─ failed: Greenhouse.*… ─┘$")
+        self.state.selected = "a"
+        self.state.press("r")  # not available, so there is still no question
+        self.state.confirm = "restart", "ap2", "Greenhouse"
+        self.assertNotIn("failed", self.last_line())
+
+
 class InATerminal(unittest.TestCase):
     def start(self, mode, width, height):
         terminal = Terminal(mode, width, height)
@@ -825,6 +947,9 @@ class InATerminal(unittest.TestCase):
         t = self.start("ok", 100, 34)
         t.expect("kettle")
         t.expect("busiestminute")
+        t.expect("ttest")
+        t.send(b"t")
+        t.expect("testdone")
         t.send(b"\x1bOB")
         t.expect("kettle🎮·perminute")
         t.send(b"r")

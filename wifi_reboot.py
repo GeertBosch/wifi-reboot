@@ -466,10 +466,10 @@ def cmd_ping(_):
         raise Failure(f"No ping replies from: {', '.join(silent)}")
 
 
-def run_operation(path, token, what, seconds):
+def run_operation(path, call, what, seconds):
     """Start an operation and wait until Google reports it done."""
     # Sent exactly once: a retry could start a second test alongside the first.
-    res = api("POST", path, token)
+    res = call("POST", path)
     op = res.get("operation") or res
     end = time.monotonic() + seconds
     while (state := op.get("operationState")) != "DONE":
@@ -478,7 +478,7 @@ def run_operation(path, token, what, seconds):
         if time.monotonic() > end:
             raise Failure(f"{what} did not finish within {seconds} seconds")
         time.sleep(1)
-        op = {**op, **api("GET", f"/operations/{op['operationId']}?prettyPrint=false", token)}
+        op = {**op, **call("GET", f"/operations/{op['operationId']}?prettyPrint=false")}
 
 
 def new_result(latest, before):
@@ -494,24 +494,24 @@ def new_result(latest, before):
     return [bps / 1e6 for bps in after[1:]]
 
 
-def internet_speed(group_id, token):
+def internet_speed(group_id, call):
     """Measure the main router's internet connection: [down, up] in Mbps."""
     def latest():
         # Google answers HTTP 500 when asked for more than one result here.
-        res = api("GET", f"/groups/{group_id}/speedTestResults?maxResultCount=1", token)
+        res = call("GET", f"/groups/{group_id}/speedTestResults?maxResultCount=1")
         return max(((r["timestamp"], int(r.get("receiveWanSpeedBps", 0)),
                      int(r.get("transmitWanSpeedBps", 0)))
                     for r in res.get("speedTestResults", [])), default=None)
 
     before = latest()
-    run_operation(f"/groups/{group_id}/wanSpeedTest?prettyPrint=false", token, "the test", 120)
+    run_operation(f"/groups/{group_id}/wanSpeedTest?prettyPrint=false", call, "the test", 120)
     return new_result(latest, before)
 
 
-def mesh_speed(group_id, ap_id, root_id, token):
+def mesh_speed(group_id, ap_id, root_id, call):
     """Measure the speed between the main router and a point: [Mbps]."""
     def latest():
-        res = api("GET", f"/groups/{group_id}/meshSpeedTestResults?maxResultCount=50", token)
+        res = call("GET", f"/groups/{group_id}/meshSpeedTestResults?maxResultCount=50")
         return max(((r["timestamp"], int(r.get("receiveSpeedBps", 0)))
                     for r in res.get("speedTestResults", []) if r["clientApId"] == ap_id),
                    default=None)
@@ -519,18 +519,18 @@ def mesh_speed(group_id, ap_id, root_id, token):
     before = latest()
     # Put the main router in speed test mode first, for every test. Without a
     # server to talk to, the point gives up and Google stores a negative speed.
-    run_operation(f"/accesspoints/{root_id}/localSpeedTest?prettyPrint=false", token,
+    run_operation(f"/accesspoints/{root_id}/localSpeedTest?prettyPrint=false", call,
                   "preparing the main router", 20)
     run_operation(f"/accesspoints/{ap_id}/meshSpeedTest?serverApId={root_id}&prettyPrint=false",
-                  token, "the test", 60)
+                  call, "the test", 60)
     return new_result(latest, before)
 
 
 def cmd_speed(args):
     cfg = load()
-    token = access_token(cfg)
+    source = UsageSource(cfg, access_token(cfg))
     group_id = cfg["group_id"]
-    aps = saved_group(cfg, token).get("accessPoints", [])
+    aps = saved_group(cfg, source.token).get("accessPoints", [])
     chosen = None
     if args.point is not None:
         chosen = find_point(aps, args.point)
@@ -551,7 +551,7 @@ def cmd_speed(args):
     if not args.mesh and not chosen:
         print("Speed between the main router and the internet:", flush=True)
         report("Internet", lambda: "{:6.0f} Mbps down, {:.0f} Mbps up".format(
-            *internet_speed(group_id, token)))
+            *internet_speed(group_id, source.call)))
     if not args.internet:
         roots = [ap for ap in aps if is_main_router(ap)]
         if len(roots) != 1:
@@ -565,7 +565,7 @@ def cmd_speed(args):
             raise Failure("This network has only a main router, so there is no mesh to test.")
         for ap in points:
             report(point_name(ap), lambda: "{:6.0f} Mbps".format(
-                *mesh_speed(group_id, ap["id"], root["id"], token)))
+                *mesh_speed(group_id, ap["id"], root["id"], source.call)))
     if failed:
         raise Failure(f"Could not test: {', '.join(failed)}")
 
@@ -833,12 +833,17 @@ def cmd_top(_):
     def lookup(ips):
         return {ip: (mac, vendor(mac, vendors)) for ip, mac in mac_addresses(ips).items()}
 
+    def measure(point):
+        group_id = cfg["group_id"]
+        return (internet_speed(group_id, source.call) if point is None
+                else mesh_speed(group_id, point, router, source.call))
+
     try:
         wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,),
                      router, lookup, source.speeds,
                      lambda point: restart_point(by_id[point], source.call),
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
-                     lambda: wired_points(aps), source.speed_test)
+                     lambda: wired_points(aps), source.speed_test, measure)
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 

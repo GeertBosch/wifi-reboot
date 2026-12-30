@@ -23,11 +23,11 @@ class Speed(unittest.TestCase):
         """The tests that were run, in order: "internet" or a point's id."""
         self.tests = []
 
-        def internet(group_id, token):
+        def internet(group_id, call):
             self.tests.append("internet")
             return [800, 700]
 
-        def mesh(group_id, ap_id, root_id, token):
+        def mesh(group_id, ap_id, root_id, call):
             self.assertEqual(root_id, "A")
             self.tests.append(ap_id)
             return [90]
