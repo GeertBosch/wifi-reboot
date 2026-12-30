@@ -60,7 +60,7 @@ HELP = (
     "?                close this help",
     "q or Ctrl-C      quit",
     "",
-    "Sorting by rating puts the weakest connection first. Sorting by rate or total adds "
+    "Sorting by rating puts the strongest connection first. Sorting by rate or total adds "
     "download and upload.",
     "",
     "Instead of a rate, paused marks a device whose internet access is paused, here or in "
@@ -641,8 +641,10 @@ class State:
                 column = (name,)
             elif by == "point":
                 column = (not row["online"], row["point"].casefold())
-            elif by == "rating":  # weakest first; then wired, then those without any
-                column = (not row["rating"][0], *rank(row["rating"]))
+            elif by == "rating":  # strongest first; then wired, then those without any
+                text, style = row["rating"]
+                level, score = rank(row["rating"])
+                column = (not text, style not in RATINGS.values(), -level, -score)
             return *column, -first, -second, name, row["id"]
 
         return sorted(rows, key=key)
@@ -1289,7 +1291,7 @@ def main_frame(state, width, height, now):
         unit = next((t for t in (f"name▴ · {unit}", "name▴ · bit/s")
                      if len(t) < c["name"]), "name▴")
     heading = table_row(c, "  ", unit, ("point" + ("▴" if mark == "point" else ""), ""),
-                        ("rating" + ("▴" if mark == "rating" else ""), ""), titles, "bold")
+                        ("rating" + ("▾" if mark == "rating" else ""), ""), titles, "bold")
 
     net = state.samples[-1]["net"] if state.samples else None
     cells = [rate(net[0]), rate(net[1])] if net else ["…", "…"]

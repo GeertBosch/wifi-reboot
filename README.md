@@ -127,7 +127,7 @@ Google does not reveal MAC addresses, so `top` pings the online devices to learn
 
 Where the histograms are too narrow for one bar per column, they fit two, with coarser heights. A window of at least 114 columns avoids that.
 
-Sorting by rating puts the weakest connection first. Sorting by rate or total adds download and upload. Columns that aren't on screen, because the window is narrow or the range is live, are skipped.
+Sorting by rating puts the strongest connection first. Sorting by rate or total adds download and upload. Columns that aren't on screen, because the window is narrow or the range is live, are skipped.
 
 #### Google data
 

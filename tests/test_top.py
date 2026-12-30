@@ -166,14 +166,15 @@ class Devices(unittest.TestCase):
         gone = station("g", connected=False, name="Beacon")
         state.set_history("1h", history([(60, 9, 9)], [(gone, [(60, 9, 0)])]), BASE)
         orders = {"now": "fedcbga", "range": "gfedcba", "name": "bgfcead", "point": "dbfcaeg",
-                  "rating": "bfcaedg"}
+                  "rating": "acfbedg"}
 
         def check(width, *wanted, key="s"):
             for sort in wanted:
                 state.press(key)
                 heading = text(top.frame(state, width, 34, BASE)[1:2])
                 self.assertEqual("".join(names(state)), orders[sort], (width, sort))
-                self.assertRegex(heading, {"now": "now▾", "range": "1h▾"}.get(sort, sort + "▴"))
+                self.assertRegex(heading, {"now": "now▾", "range": "1h▾", "rating": "rating▾"}.get(
+                    sort, sort + "▴"))
                 self.assertEqual(len(re.findall("[▾▴]", heading)), 1)
 
         top.frame(state, 100, 34, BASE)
