@@ -22,8 +22,18 @@ ATTIC, SHED = point("A", "Attic", root=True), point("S", "Shed", "10.0.0.2")
 class FindPoint(unittest.TestCase):
     def test_names(self):
         self.assertIs(w.find_point([ATTIC, SHED], " shed "), SHED)
-        for aps, name in (([ATTIC, SHED], "she"), ([ATTIC, SHED], ""), ([SHED, SHED], "Shed")):
-            with self.assertRaisesRegex(w.Failure, "The points are: .*Shed"):
+        for aps, name in (([ATTIC, SHED], "sheds"), ([ATTIC, SHED], ""), ([SHED, SHED], "Shed")):
+            with self.assertRaisesRegex(w.Failure, ": .*Shed"):
+                w.find_point(aps, name)
+
+    def test_partial_names(self):
+        aps = [ATTIC, SHED, point("O", "Old Shed"), point("B", "Barn")]
+        for name, wanted in (("att", "A"), (" OLD", "O"), ("arn", "B"), ("shed", "S")):
+            self.assertEqual(w.find_point(aps, name)["id"], wanted)
+        with self.assertRaisesRegex(w.Failure, "Several points match 'she': Old Shed, Shed$"):
+            w.find_point(aps, "she")
+        for name in ("", " ", "garage"):
+            with self.assertRaisesRegex(w.Failure, "No point matches"):
                 w.find_point(aps, name)
 
 
@@ -80,19 +90,19 @@ class RestartPoint(unittest.TestCase):
 
 class Command(unittest.TestCase):
     def test_only_the_named_point(self):
-        args = argparse.Namespace(point="shed", scheduled_hour=None)
+        aps = [ATTIC, SHED, point("G", "Greenhouse")]
+        args = argparse.Namespace(point="sh", scheduled_hour=None)
         with (mock.patch.object(w, "load", return_value={"group_id": "G"}),
               mock.patch.object(w, "access_token", return_value="t"),
-              mock.patch.object(w, "saved_group",
-                                return_value={"accessPoints": [ATTIC, SHED]}),
+              mock.patch.object(w, "saved_group", return_value={"accessPoints": aps}),
               mock.patch.object(w, "point_status", return_value={}),
               mock.patch.object(w, "log"),
               mock.patch.object(w, "api", return_value={}) as api):
             w.cmd_reboot(args)
             api.assert_called_once_with("POST", "/accesspoints/S/reboot?prettyPrint=false", "t")
-            args.point = "Barn"
-            with self.assertRaises(w.Failure):
-                w.cmd_reboot(args)
+            for args.point in ("Barn", "", "e"):  # none, none, several
+                with self.assertRaises(w.Failure):
+                    w.cmd_reboot(args)
             api.assert_called_once()
 
 

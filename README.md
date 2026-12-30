@@ -23,7 +23,7 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot setup` | Sign in and choose the network |
 | `./wifi-reboot check` | Test the sign-in, list the points and show router uptime; restarts nothing |
 | `./wifi-reboot ping` | Ping each point and show latency, packet loss, uptime and hardware (about 10 seconds) |
-| `./wifi-reboot speed` | Measure the speed of the internet connection and of the mesh (about 2 minutes); `--internet` or `--mesh` tests only that part |
+| `./wifi-reboot speed` | Measure the speed of the internet connection and of the mesh (about 2 minutes); `--internet` or `--mesh` tests only that part, `--point "Living Room"` only that point |
 | `./wifi-reboot top` | Show internet usage per device, full screen: live and over the last hour, day or month |
 | `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation; `--point "Living Room"` restarts only that point |
@@ -33,6 +33,8 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot uninstall` | Remove the nightly job |
 
 `reboot` waits until the network or point has restarted and is back online. Restarting the main router's point takes the whole network offline too. To confirm that a single point restarted, the Mac must be on the same network. Commands exit with status 1 on failure.
+
+Wherever a command takes the name of a point, part of it is enough, such as `--point liv` for the Living Room. If several points match, the command lists them and does nothing. A point's full name always selects that point, even if it is also part of another name.
 
 ## Pausing devices
 
@@ -59,6 +61,7 @@ Notes below the table warn about things that can make the times look worse than 
 
 - `--internet` tests only the internet connection. It briefly uses the full connection, which can transfer a gigabyte or more on a fast line; keep that in mind if you have a data cap.
 - `--mesh` tests only the points, about 15 seconds each.
+- `--point "Living Room"` tests only between the main router and that point.
 
 Other traffic lowers the results, so run it more than once before drawing conclusions. If one test fails, the others still run, and the command exits with status 1.
 
@@ -88,7 +91,7 @@ In a window of at least 76 columns and 16 lines, the details are next to the his
 - **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
 - **For the internet connection**: the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
-The speeds to the main router come from the last `./wifi-reboot speed --mesh`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` never runs a test itself, but shows new results within about a minute.
+The speeds to the main router come from the last `./wifi-reboot speed --mesh` or `--point`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` never runs a test itself, but shows new results within about a minute.
 
 Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network.
 

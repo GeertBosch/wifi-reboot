@@ -7,7 +7,8 @@
              hardware (~10 s)
   speed      measure the speed of the internet connection and between the main
              router and each point, with Google's own tests (~2 min);
-             --internet or --mesh to run only that part
+             --internet or --mesh to run only that part, --point NAME to test
+             only between the main router and that point
   top        show internet usage per device, live and over the last hour, day or
              month, full screen; q to quit
   monitor    list the devices online, then log joins, leaves and moves until
@@ -530,6 +531,12 @@ def cmd_speed(args):
     token = access_token(cfg)
     group_id = cfg["group_id"]
     aps = saved_group(cfg, token).get("accessPoints", [])
+    chosen = None
+    if args.point is not None:
+        chosen = find_point(aps, args.point)
+        if is_main_router(chosen):
+            raise Failure(f"{point_name(chosen)} is the main router. "
+                          "To test its internet connection, use --internet.")
     failed = []
 
     def report(name, measure):
@@ -541,7 +548,7 @@ def cmd_speed(args):
             print(f"FAILED: {e}", flush=True)
 
     # One test at a time: simultaneous tests would compete with each other.
-    if not args.mesh:
+    if not args.mesh and not chosen:
         print("Speed between the main router and the internet:", flush=True)
         report("Internet", lambda: "{:6.0f} Mbps down, {:.0f} Mbps up".format(
             *internet_speed(group_id, token)))
@@ -550,10 +557,10 @@ def cmd_speed(args):
         if len(roots) != 1:
             raise Failure("Could not tell which point is the main router.")
         root = roots[0]
-        points = [ap for ap in aps if ap is not root]
+        points = [chosen] if chosen else [ap for ap in aps if ap is not root]
         if points:
-            print(f"Speed between the main router ({point_name(root)}) and each point:",
-                  flush=True)
+            print(f"Speed between the main router ({point_name(root)}) and "
+                  f"{'one' if chosen else 'each'} point:", flush=True)
         elif args.mesh:
             raise Failure("This network has only a main router, so there is no mesh to test.")
         for ap in points:
@@ -903,13 +910,18 @@ def in_window(now, hour):
 
 
 def find_point(aps, name):
+    """The point with exactly this name, or else the only one whose name contains it."""
     wanted = name.strip().casefold()
     found = [ap for ap in aps if point_name(ap).casefold() == wanted]
+    if wanted and not found:
+        found = [ap for ap in aps if wanted in point_name(ap).casefold()]
     if len(found) == 1:
         return found[0]
-    names = ", ".join(sorted(point_name(ap) for ap in aps))
-    raise Failure(f"{'Several points are' if found else 'No point is'} called {name!r}. "
-                  f"The points are: {names}")
+    if found:
+        names = ", ".join(sorted(map(point_name, found)))
+        raise Failure(f"Several points match {name!r}: {names}")
+    names = ", ".join(sorted(map(point_name, aps)))
+    raise Failure(f"No point matches {name!r}. The points are: {names}")
 
 
 def restart_point(ap, call):
@@ -1090,13 +1102,17 @@ def main():
                                        help="the device's name or IP address")
     sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
     sub.choices["reboot"].add_argument("--point", metavar="NAME",
-                                       help="only restart this point, such as 'Living Room'")
+                                       help="only restart this point, such as 'Living Room' "
+                                            "or just 'liv'")
     sub.choices["install"].add_argument("--hour", type=int, default=3, choices=range(24))
     part = sub.choices["speed"].add_mutually_exclusive_group()
     part.add_argument("--internet", action="store_true",
                       help="only test the internet connection")
     part.add_argument("--mesh", action="store_true",
                       help="only test between the main router and each point")
+    part.add_argument("--point", metavar="NAME",
+                      help="only test between the main router and this point, "
+                           "such as 'Living Room' or just 'liv'")
     sub.choices["monitor"].add_argument("--once", action="store_true",
                                         help="list the devices and exit")
     sub.choices["monitor"].add_argument("--all", action="store_true",
