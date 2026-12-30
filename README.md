@@ -3,6 +3,8 @@
 Restart a Google/Nest Wifi mesh from the command line, or every night on a schedule. macOS only.
 
 It uses the Google Home cloud API, which is unofficial and could change or stop working at any time.
+As I was having fun, we went well beyond "reboot" and this really is a Google/Nest Wifi mesh monitoring tool.
+Most functionality can be accessed from the wifi-top TUI.
 
 ## Install
 
@@ -31,6 +33,12 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot unpause NAME` | Give a paused device its internet access back |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
 | `./wifi-reboot uninstall` | Remove the nightly job |
+
+The commands for everyday use have short versions that take the same options: `./wifi-top`, `./wifi-ping`, `./wifi-monitor` and `./wifi-speed`. To run those from any folder, link them into one that is in your `PATH`, such as `~/bin`:
+
+```sh
+ln -s "$PWD"/wifi-{top,ping,monitor,speed} ~/bin/
+```
 
 `reboot` waits until the network or point has restarted and is back online. Restarting the main router's point takes the whole network offline too. To confirm that a single point restarted, the Mac must be on the same network. Commands exit with status 1 on failure.
 
