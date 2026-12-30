@@ -122,7 +122,7 @@ caffeinate -i ./wifi-reboot monitor | tee -a ~/Library/Logs/wifi-monitor.log
 | `JOINED`, `LEFT`, `MOVED` | A device came online, went offline or switched to another point |
 | `APPEARED`, `DISAPPEARED` | An offline entry was added to or dropped from Google's list; no device joined or left. Only shown with `--all` |
 
-"Last active" is when Google last saw the device online. For many old entries Google has no record. The log then uses the monitor's own: when it last saw the device online, or `never online in 2.0 h of monitoring`. For `APPEARED` and `DISAPPEARED`, the part in brackets is what the monitor itself has observed since it started. Expect many of these lines if Google's list is full of old entries.
+"Last active" is when Google last saw the device online. For many old entries Google has no record. The log then uses the monitor's own: when it last saw the device online, or `never online in 2.0h of monitoring`. For `APPEARED` and `DISAPPEARED`, the part in brackets is what the monitor itself has observed since it started. Expect many of these lines if Google's list is full of old entries.
 
 Google does not reveal MAC addresses, so `monitor` pings the online devices to learn them. This needs the Mac to be on the same network. The vendor is the maker of the network hardware, which is often not the brand on the device. `(private address)` means the device made up its address, as Apple devices do, so the vendor can't be known.
 

@@ -435,7 +435,12 @@ class Drawing(unittest.TestCase):
 
     def test_number_formats(self):
         self.assertEqual([top.rate(n) for n in (0, 999, 12_300, 2_700_000, 999_999)],
-                         ["·", "<1 k", "12 k", "2.7 M", "1.0 M"])
+                         ["·", "<1k", "12k", "2.7M", "1.0M"])
+        self.assertEqual([top.rate(n, "bps") for n in (999, 12_300, 2_700_000)],
+                         ["<1 kbps", "12 kbps", "2.7 Mbps"])
+        self.assertEqual([top.axis_rate(n) for n in (0, 500, 15_000, 2_000_000)],
+                         ["0", "500", "15k", "2M"])
+        self.assertEqual([top.axis_amount(n) for n in (500, 15_000)], ["500B", "15 kB"])
         self.assertEqual([top.amount(n) for n in (0, 5, 55_900, 2_100_000_000, 999_999)],
                          ["·", "<1 kB", "55.9 kB", "2.1 GB", "1.0 MB"])
 
@@ -544,12 +549,12 @@ class Drawing(unittest.TestCase):
             {"clientApId": "ap2"}, {}, None]}, BASE)
         screen = text(top.frame(state, 100, 34, BASE))
         self.assertRegex(screen, r"Attic +\(router\) +0 ")
-        self.assertRegex(screen, r"Greenhouse +120 Mbps +10 min +1 ")
+        self.assertRegex(screen, r"Greenhouse +120 Mbps +10m +1 ")
         self.assertRegex(screen, r"point +to router +tested +devices")
         state.press("down")
         for size in ((100, 34), (80, 34)):
             screen = text(top.frame(state, *size, BASE))
-            for wanted in ("device +Weak 21", "IP +10.0.0.1", "MAC +looking up", "to router +120 Mbps · 10 min ago",
+            for wanted in ("device +Weak 21", "IP +10.0.0.1", "MAC +looking up", "to router +120 Mbps · 10m ago",
                            "5 GHz · Wi-Fi 5", "streams +2 Rx", "type +Toaster"):
                 self.assertRegex(screen, wanted)
             joined = "Weak 21 · 5 GHz · Wi-Fi 5" in screen
@@ -579,8 +584,8 @@ class Drawing(unittest.TestCase):
             state.set_speed_test([], BASE)
         for response, wanted in (
                 ({}, "untested"), ({"speedTestResults": [{}, None]}, "untested"),
-                (result("808569856", "739299904"), "↓809 ↑739 Mbps · 3 h ago"),
-                (result("-8", "-8"), "test failed · 3 h ago")):
+                (result("808569856", "739299904"), "↓809 ↑739 Mbps · 3h ago"),
+                (result("-8", "-8"), "test failed · 3h ago")):
             state.set_speed_test(response, BASE)
             self.assertEqual(line(40), f"internet  {wanted}")
         state.set_speed_test(result("9400000000", "9300000000", 600), BASE)
@@ -688,7 +693,7 @@ class Drawing(unittest.TestCase):
         screen = text(top.frame(state, 92, 30, BASE + 2)).splitlines()
         self.assertIn("live: no route", screen[0])
         state.errors.clear()
-        self.assertIn("updated 2 s ago", text(top.frame(state, 92, 30, BASE + 2)))
+        self.assertIn("updated 2s ago", text(top.frame(state, 92, 30, BASE + 2)))
 
     def test_workers_report_errors_and_back_off(self):
         class Stop:

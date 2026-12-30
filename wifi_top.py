@@ -140,6 +140,8 @@ def fit(segments, width):
 
 # Numbers
 
+# A unit of one letter is a suffix, as in 12k; longer ones are words, as in 12 kbps.
+
 def scaled(value, units):
     """value in the largest unit it reaches, such as (2.1, "GB"); None if below all."""
     for size, unit in units:
@@ -158,28 +160,30 @@ def amount(n):
     return f"{number:.1f} {unit}" if number < 99.95 else f"{number:.0f} {unit}"
 
 
-def rate(n):
-    """Bits per second for a table cell."""
+def rate(n, word=""):
+    """Bits per second for a table cell; word completes the unit for use in a text."""
     if not n:
         return "·"
     found = scaled(n, ((1e9, "G"), (1e6, "M"), (1e3, "k")))
     if not found:
-        return "<1 k"
+        found = "<1", "k"
     number, unit = found
-    return f"{number:.1f} {unit}" if unit != "k" and number < 99.95 else f"{number:.0f} {unit}"
+    if number != "<1":
+        number = f"{number:.1f}" if unit != "k" and number < 99.95 else f"{number:.0f}"
+    return f"{number} {unit}{word}" if word else f"{number}{unit}"
 
 
 def axis_amount(n):
     for size, unit in ((1e12, "TB"), (1e9, "GB"), (1e6, "MB"), (1e3, "kB")):
         if n >= size:
             return f"{n / size:g} {unit}"
-    return f"{n:g} B"
+    return f"{n:g}B"
 
 
 def axis_rate(n):
     for size, unit in ((1e9, "G"), (1e6, "M"), (1e3, "k")):
         if n >= size:
-            return f"{n / size:g} {unit}"
+            return f"{n / size:g}{unit}"
     return f"{n:g}"
 
 
@@ -733,10 +737,10 @@ def table_row(c, marker, name, point, rated, cells, style=""):
 def age(seconds):
     seconds = max(0, int(seconds))
     if seconds < 120:
-        return f"{seconds} s"
+        return f"{seconds}s"
     if seconds < 7200:
-        return f"{seconds // 60} min"
-    return f"{seconds // 3600} h" if seconds < 172800 else f"{seconds // 86400} d"
+        return f"{seconds // 60}m"
+    return f"{seconds // 3600}h" if seconds < 172800 else f"{seconds // 86400}d"
 
 
 def header(state, width, now):
@@ -828,8 +832,8 @@ def chart(state, rows_high, inner):
         else:
             peak = max(series, default=0)
             most = amount(peak)
-            speed = f" ({rate(peak * 8 / PER_SECONDS[state.range])}bps)" if peak else ""
-            whole = f"{amount(sum(series)) if sum(series) else '0 B'} total"
+            speed = f" ({rate(peak * 8 / PER_SECONDS[state.range], 'bps')})" if peak else ""
+            whole = f"{amount(sum(series)) if sum(series) else '0B'} total"
             busiest = f"{whole}, busiest {PER[state.range]} {most}"
             shortest = f"{whole}, max {most}"
             # The longest that fits, rather than cut a number short.
@@ -1125,7 +1129,7 @@ def main_frame(state, width, height, now):
 
     if chart_rows:
         chosen = rows[at - 1]["name"] if at else "Internet"
-        per = f"every {INTERVAL['live']} s" if live else f"per {PER[rng]}"
+        per = f"every {INTERVAL['live']}s" if live else f"per {PER[rng]}"
         note = f" {tabs} "
         # The name gives way before the period and the range tabs do.
         room = width - 4 - len(note) - len(per) - 5

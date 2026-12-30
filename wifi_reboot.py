@@ -4,9 +4,9 @@
   setup      one-time Google sign-in, saves a token
   check      sign in and list the network; does not restart anything
   ping       ping each point from this Mac; show latency, loss, uptime and
-             hardware (~10 s)
+             hardware (~10s)
   speed      measure the speed of the internet connection and between the main
-             router and each point, with Google's own tests (~2 min);
+             router and each point, with Google's own tests (~2m);
              --internet or --mesh to run only that part, --point NAME to test
              only between the main router and that point
   top        show internet usage per device, live and over the last hour, day or
@@ -243,7 +243,7 @@ def cmd_check(_):
     else:
         raise Failure("Sign-in works, but the saved network is gone. Run setup again.")
     up = router_uptime()
-    print("Router uptime: " + (f"{up / 3600:.1f} hours" if up is not None else "not readable"))
+    print("Router uptime: " + (f"{up / 3600:.1f}h" if up is not None else "not readable"))
 
 
 def ping_times(ip):
@@ -439,7 +439,7 @@ def cmd_ping(_):
         else:
             delays = ["-"] * 3
         print(row.format(point_name(ap)[:20], ip or "?", hardware,
-                         f"{up / 3600:.1f} h" if up is not None else "?",
+                         f"{up / 3600:.1f}h" if up is not None else "?",
                          f"{100 * (sent - len(ms)) / sent:.0f}%" if ip else "-", *delays))
     for ap, ip, ms in zip(aps, ips, times):
         if ms and ip not in statuses:
@@ -653,10 +653,10 @@ def station_link(s):
 
 def duration(seconds):
     seconds = max(0, int(seconds))
-    for size, unit in ((86400, "d"), (3600, "h"), (60, "min")):
+    for size, unit in ((86400, "d"), (3600, "h"), (60, "m")):
         if seconds >= size:
-            return f"{seconds / size:.1f} {unit}"
-    return f"{seconds} s"
+            return f"{seconds / size:.1f}{unit}"
+    return f"{seconds}s"
 
 
 def last_activity(s):
@@ -853,7 +853,7 @@ def cmd_monitor(args):
     print_stations(found, points, vendors)
     if args.once:
         return
-    print(f"\nWatching every {args.interval} s; summary every 10 min. Ctrl-C to stop.", flush=True)
+    print(f"\nWatching every {args.interval}s; summary every 10m. Ctrl-C to stop.", flush=True)
 
     online = {i: s for i, s in found.items() if s.get("connected")}
     history = ListHistory(found)
@@ -891,8 +891,8 @@ def cmd_monitor(args):
             if minutes >= 10:
                 up = router_uptime()
                 log(f"SUMMARY {len(online)} online, {len(found)} listed, "
-                    f"{returned / minutes:.1f} offline entries reappearing/min, router up "
-                    + (f"{up / 3600:.1f} h" if up is not None else "unknown"))
+                    f"{returned / minutes:.1f} offline entries reappearing per minute, router up "
+                    + (f"{up / 3600:.1f}h" if up is not None else "unknown"))
                 returned, since = 0, time.monotonic()
     except KeyboardInterrupt:
         print("\nStopped.")
@@ -950,7 +950,7 @@ def restart_point(ap, call):
         raise Failure(f"no sign within 8 minutes that {name} restarted")
     if is_main_router(ap) and not wait_for(online, 180):
         raise Failure(f"{name} restarted, but the internet is not back")
-    return f"{name} restarted and is back after {time.monotonic() - sent:.0f} s."
+    return f"{name} restarted and is back after {time.monotonic() - sent:.0f}s."
 
 
 def cmd_reboot(args):
@@ -972,7 +972,7 @@ def cmd_reboot(args):
     token = access_token(cfg)
     before = router_uptime()
     log("Requesting restart. Router uptime before: "
-        + (f"{before / 3600:.1f} h" if before is not None else "unknown"))
+        + (f"{before / 3600:.1f}h" if before is not None else "unknown"))
     # Sent exactly once: retrying after a timeout could restart the network twice.
     sent = time.monotonic()
     res = api("POST", f"/groups/{cfg['group_id']}/reboot?prettyPrint=false", token)
@@ -991,7 +991,7 @@ def cmd_reboot(args):
         raise Failure("No sign of a restart within 8 minutes.")
     if not wait_for(online, 180):
         raise Failure("The network went down, but the internet is not back.")
-    log(f"Confirmed: restarted and online after {time.monotonic() - sent:.0f} s.")
+    log(f"Confirmed: restarted and online after {time.monotonic() - sent:.0f}s.")
 
 
 def find_station(found, name):

@@ -63,7 +63,7 @@ class RestartPoint(unittest.TestCase):
     def test_waits_for_the_new_uptime(self):
         # Still up, then unreachable, then freshly started.
         message = self.restart(SHED, [900, 905, None, None, 3])
-        self.assertEqual(message, "Shed restarted and is back after 15 s.")
+        self.assertEqual(message, "Shed restarted and is back after 15s.")
         self.assertEqual(self.calls, [("POST", "/accesspoints/S/reboot?prettyPrint=false")])
 
     def test_unconfirmed(self):
@@ -75,7 +75,7 @@ class RestartPoint(unittest.TestCase):
             self.restart(SHED, [900], {"operation": {"operationState": "FAILED"}})
 
     def test_main_router_also_waits_for_the_internet(self):
-        self.assertIn("after 10 s", self.restart(ATTIC, [900, 1], online=(False, False, True)))
+        self.assertIn("after 10s", self.restart(ATTIC, [900, 1], online=(False, False, True)))
         with self.assertRaisesRegex(w.Failure, "internet is not back"):
             self.restart(ATTIC, [900, 1], online=())
 
