@@ -114,7 +114,7 @@ The details of a device also show how long its point has been up, such as `Maste
 
 In a window of at least 76 columns and 16 lines, the details are next to the histograms:
 
-- **For a device**: `device` is Google's rating of its connection, with the band and Wi-Fi generation; in narrower panels those are on a separate `link` line. `to device` is the measured speed from its point to the device itself, if it was tested on that point. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, receive streams, type and hostname follow as far as there is room. What Google doesn't report is left out.
+- **For a device**: `device` is Google's rating of its connection, with the band, Wi-Fi generation and number of receive streams, such as `2 Rx`; if they don't fit, those are on a separate `link` line. `to device` is the measured speed from its point to the device itself, if it was tested on that point. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, type and hostname follow as far as there is room. What Google doesn't report is left out.
 - **For the internet connection**: the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested if there is room, and its number of devices online. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
 The speeds to the main router come from the last `./wifi-reboot speed --mesh` or `--point`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` shows new results within about a minute.
@@ -125,7 +125,7 @@ The device test is the one in Google Home, and `top` shows results from there to
 
 Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network.
 
-Where the histograms are too narrow for one bar per column, they fit two, with coarser heights. A window of about 110 columns avoids that.
+Where the histograms are too narrow for one bar per column, they fit two, with coarser heights. A window of at least 114 columns avoids that.
 
 Sorting by rating puts the weakest connection first. Sorting by rate or total adds download and upload. Columns that aren't on screen, because the window is narrow or the range is live, are skipped.
 

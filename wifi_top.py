@@ -30,7 +30,9 @@ BLOCKS = " ▁▂▃▄▅▆▇█"
 QUARTERS = (" ▗▐", "▖▄▟", "▌▙█")  # by the height of the left and the right half, 0 to 2
 BARS = {"live": 60, "1h": 60, "24h": 24, "30d": 30}  # bars that should fit in a chart
 AXIS = 11  # columns left of the bars
-PANEL_MIN, PANEL_MAX = 28, 40  # width of the details beside the charts
+PANEL_MIN, PANEL_MAX = 28, 50  # width of the details beside the charts
+PANEL_FAIR = 36  # what the details keep before the charts get a column for every bar
+PANEL_AGED = 40  # from this width, the list of points shows how old the speeds are
 MISSES = 3  # failed checks in a row before a point counts as down; busy ones can miss one
 RECENT_BOOT = 1800  # seconds; Google can list devices on the wrong point for this long
 LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
@@ -977,7 +979,7 @@ def chart(state, rows_high, inner):
     gap = 1 if step > 1 else 0
     shown = max(1, int(available / step))
     out = []
-    for n, (title, style) in enumerate((("↓ download", "down"), ("↑ upload", "up"))):
+    for n, (title, style) in enumerate((("↓ down", "down"), ("↑ up", "up"))):
         series = [v[n] for v in values]
         if live:
             text = (f"now {rate(series[-1])}, peak {rate(max(series))} bit/s")
@@ -990,8 +992,8 @@ def chart(state, rows_high, inner):
             shortest = f"{whole}, max {most}"
             # The longest that fits, rather than cut a number short.
             text = next((t for t in (busiest + speed, shortest + speed, busiest)
-                         if len(t) <= inner - AXIS), shortest)
-        out.append([(f"{title:<11}", style), (text, "")])
+                         if len(t) <= inner - 7), shortest)
+        out.append([(f"{title:<7}", style), (text, "")])
         out += histogram(series[-shown:], rows_high, step, gap,
                          axis_rate if live else axis_amount, style)
     bucket = BUCKET.get(state.range, 0)
@@ -1002,7 +1004,7 @@ def chart(state, rows_high, inner):
 def panel_width(width):
     """Width of the details beside the charts; 0 if there is no room for them."""
     room = width - 4 - 3 - AXIS  # what the bars and the panel share
-    if room - PANEL_MIN >= BARS["1h"]:
+    if room - PANEL_FAIR >= BARS["1h"]:
         return min(PANEL_MAX, room - BARS["1h"])
     panel = min(PANEL_MAX, room - BARS["1h"] // 2)  # with two bars in a column
     return panel if panel >= PANEL_MIN else 0
@@ -1040,11 +1042,16 @@ def device_details(state, station, online, width, now):
     cap = known("wirelessCap")
     link = state.label(state.link, station) if online else ""
     wifi = WIFI.get(cap, cap.removeprefix("CAP_"))
-    link = " · ".join(t for t in (link, wifi) if t)
+    streams = number(station, "numberOfRxSpatialStream")
+    parts = [t for t in (link, wifi, f"{streams} Rx" if streams else "") if t]
+    while len(parts) > 1 and text_width(" · ".join(parts)) > width - 10:
+        parts.pop()  # rather than cutting it short
+    link = " · ".join(parts)
     rated, style = state.quality.get(station["id"], ("", "")) if online else ("", "")
     device = [(rated, style)] if rated else []
-    if online and link and width == PANEL_MAX:
-        device.append((f" · {link}" if rated else link, ""))
+    joined = f" · {link}" if rated else link
+    if online and link and text_width(rated + joined) <= width - 10:
+        device.append((joined, ""))
         link = ""
     point_name = clean(point_label(station, state.points)) if online else ""
     status, status_style = (state.device_point_status(station["id"], point, now) if online
@@ -1064,7 +1071,6 @@ def device_details(state, station, online, width, now):
     if tested:
         speed += f" · {tested} ago"
     to_device = state.to_device(station, now) if online else ("", "")
-    streams = number(station, "numberOfRxSpatialStream")
     fields = [("status", [(paused(station, now), "ok") if online else ("offline", "")]),
               ("last seen", [("" if online else last_seen(station), "")]),
               ("device", device),
@@ -1075,7 +1081,6 @@ def device_details(state, station, online, width, now):
               ("IP", [(ip, "")]),
               ("MAC", [(mac, "")]),
               ("vendor", [(clean(vendor) or known("curatedOuiName"), "")]),
-              ("streams", [(f"{streams} Rx" if streams else "", "")]),
               ("type", [(known("friendlyType") or known("unfilteredFriendlyType"), "")]),
               ("hostname", [(known("dhcpHostname").strip("*"), "")])]
     return [[(f"{name:<10}", "dim"), *value] for name, value in fields
@@ -1101,7 +1106,7 @@ def internet_details(state, width, now):
 
 def point_details(state, width, height, now):
     """The points, with the speed of their connection to the router and their devices."""
-    aged = 7 if width == PANEL_MAX else 0  # width of the column with the age of the speed
+    aged = 7 if width >= PANEL_AGED else 0  # width of the column with the age of the speed
     left = width - aged - 9  # name and speed; the rest is for " 17+wired"
     out = [[(pad("point", left - 9) + "to router" + pad("tested", aged, True) + " devices",
              "dim")]]

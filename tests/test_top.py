@@ -284,7 +284,7 @@ class Restarting(unittest.TestCase):
         self.assertEqual(self.asked, ["ap2"])  # one at a time
         self.state.restarted("Greenhouse restarted\nand is back")
         self.assertIn("Greenhouse restarted and is back", self.last()[0])
-        self.assertIn("q quit", self.last(now=time.time() + 60)[0])
+        self.assertIn("r restart  ? ", self.last(now=time.time() + 60)[0])
 
     def test_nothing_to_restart(self):
         for selected, reason in ((None, "Select a device"), ("dddd", "offline"),
@@ -359,7 +359,7 @@ class Pausing(unittest.TestCase):
         self.assertIn("Still busy: Pausing toaster-a", self.last()[0])
         self.state.pause_ended("toaster-a is paused.")
         self.assertIn("toaster-a is paused.", self.last()[0])
-        self.assertIn("q quit", self.last(now=time.time() + 60)[0])
+        self.assertIn("r restart  ? ", self.last(now=time.time() + 60)[0])
 
     def test_a_paused_device_is_unpaused(self):
         self.state.selected = "bb"
@@ -428,10 +428,11 @@ class Drawing(unittest.TestCase):
     def test_two_bars_in_a_column(self):
         bars = top.histogram([4, 3, 2, 1, 0, 1, 4], 2, 0.5, 0, top.axis_amount, "down")
         self.assertEqual([line[1][0] for line in bars], ["▙  ▌", "█▙▗▌"])
-        for width in (76, 80, 100):  # the whole hour stays visible beside the details
-            self.assertGreaterEqual(2 * (width - 7 - top.AXIS - top.panel_width(width)), 60)
-        self.assertEqual([top.panel_width(w) for w in (75, 76, 80, 100, 106, 200)],
-                         [0, 28, 32, 40, 28, 40])
+        for width in range(76, 200):  # the whole hour stays visible beside the details
+            self.assertGreaterEqual((1 if width >= 114 else 2)
+                                    * (width - 7 - top.AXIS - top.panel_width(width)), 60)
+        self.assertEqual([top.panel_width(w) for w in (75, 76, 80, 100, 113, 114, 130, 200)],
+                         [0, 28, 32, 50, 50, 36, 50, 50])
 
     def test_number_formats(self):
         self.assertEqual([top.rate(n) for n in (0, 999, 12_300, 2_700_000, 999_999)],
@@ -501,10 +502,10 @@ class Drawing(unittest.TestCase):
         state = full_state()
         wide = text(top.frame(state, 100, 34, BASE))
         self.assertIn(" rating ", wide)
-        self.assertRegex(wide, r"↓ download .* total, max [\d.]+ MB \(\d+ kbps\) +│")
+        self.assertRegex(wide, r"↓ down .* total, max [\d.]+ MB \(\d+ kbps\) +│")
         self.assertIn("busiest minute", text(top.frame(state, 120, 34, BASE)))
         medium = text(top.frame(state, 80, 34, BASE))
-        self.assertRegex(medium, r"↓ download .* total, max [\d.]+ MB +│")
+        self.assertRegex(medium, r"↓ down .* total, max [\d.]+ MB( \(\d+ kbps\))? +│")
         self.assertNotIn(" rating ", medium)
         self.assertIn("Greenhouse", medium)
         self.assertNotIn("Greenhouse", text(top.frame(state, 60, 34, BASE)))
@@ -555,10 +556,18 @@ class Drawing(unittest.TestCase):
         for size in ((100, 34), (80, 34)):
             screen = text(top.frame(state, *size, BASE))
             for wanted in ("device +Weak 21", "IP +10.0.0.1", "MAC +looking up", "to router +120 Mbps · 10m ago",
-                           "5 GHz · Wi-Fi 5", "streams +2 Rx", "type +Toaster"):
+                           " 5 GHz · Wi-Fi 5 · 2 Rx", "type +Toaster"):
                 self.assertRegex(screen, wanted)
-            joined = "Weak 21 · 5 GHz · Wi-Fi 5" in screen
-            self.assertEqual((joined, "link " in screen), (size[0] == 100, size[0] == 80))
+            self.assertNotIn("streams", screen)
+        for rated, width, wanted in (  # the link joins the rating if all of it fits
+                ("OK 43", 40, ["device    OK 43 · 5 GHz · Wi-Fi 5 · 2 Rx"]),
+                ("OK 43", 39, ["device    OK 43", "link      5 GHz · Wi-Fi 5 · 2 Rx"]),
+                ("Great 100", 40, ["device    Great 100", "link      5 GHz · Wi-Fi 5 · 2 Rx"]),
+                ("Great 100", 31, ["device    Great 100", "link      5 GHz · Wi-Fi 5"]),
+                ("", 32, ["device    5 GHz · Wi-Fi 5 · 2 Rx"])):
+            state.quality = {"a": (rated, "ok")} if rated else {}
+            lines = text(top.device_details(state, s, True, width, BASE)).splitlines()
+            self.assertEqual([t for t in lines if t.startswith(("device", "link"))], wanted)
         self.assertNotIn("hostname", screen)  # masked by Google
         self.assertNotIn("to router", text(top.frame(state, 75, 34, BASE)))
         state.set_macs(state.unknown_macs(0), {"10.0.0.1": ("00:11:22:33:44:55", "Acme")}, 0)
@@ -904,7 +913,7 @@ class PointStatus(unittest.TestCase):
             self.assertEqual(self.state.device_point_status("a", "ap2", BASE)[1], wanted)
         self.state.set_points({"ap1": (9000, None), "ap2": (1800, None)}, BASE)
         self.assertIn("Greenhouse · 30m uptime", text(top.frame(self.state, 100, 34, BASE)))
-        self.state.points = {**POINTS, "ap2": "Greenhouse at the back"}
+        self.state.points = {**POINTS, "ap2": "Greenhouse at the back of the garden"}
         for width in range(76, 101):  # the name gives way to the uptime
             self.assertRegex(text(top.frame(self.state, width, 34, BASE)), r"point +Green.*… · up 30m +│")
 
