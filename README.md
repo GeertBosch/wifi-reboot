@@ -31,6 +31,7 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation; `--point "Living Room"` restarts only that point |
 | `./wifi-reboot pause NAME` | Cut off a device's internet access until you unpause it |
 | `./wifi-reboot unpause NAME` | Give a paused device its internet access back |
+| `./wifi-reboot rename NAME NEW_NAME` | Rename a device, as in Google Home; `--reset` instead of a new name restores the automatic one |
 | `./wifi-reboot install` | Restart every night at 03:00; use `--hour 4` for another hour (0–23) |
 | `./wifi-reboot uninstall` | Remove the nightly job |
 
@@ -53,6 +54,12 @@ That code is the end of Google's own ID for the device, not of its MAC address. 
 - A pause started here has no end time: it lasts until you unpause the device, here or in Google Home.
 - Unpausing also ends a pause that was started in Google Home. Whether it can override a scheduled pause is untested.
 - You can't pause the Mac you run this on, because it could then not unpause itself.
+
+## Renaming devices
+
+`rename` changes what a device is called here and in Google Home, such as `rename "Watch (1A2B3C)" "Anna's watch"`. The first name works as it does for [`pause`](#pausing-devices), and the device may be offline. The command waits until Google shows the new name, usually a second or so.
+
+`rename NAME --reset` goes back to the name Google gives the device by itself. Nothing changes on the device: a phone keeps the name in its own settings.
 
 ## Pinging the points
 
@@ -79,7 +86,7 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 ## Watching usage
 
-`top` shows the name of the Wi-Fi network in the top border, if there is room. It lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you pause a device with `p` or restart a point with `r`; `t` runs speed tests. Rates are in bits per second, totals in bytes. The rate shown with the busiest minute, hour or day is the average over that period, so short peaks were higher; it is left out where there is no room.
+`top` shows the name of the Wi-Fi network in the top border, if there is room. It lists the internet connection and the devices, heaviest current use first, with histograms of download and upload for the selected row and details about it. It changes nothing, unless you rename a device with `n`, pause one with `p` or restart a point with `r`; `t` runs speed tests. Rates are in bits per second, totals in bytes. The rate shown with the busiest minute, hour or day is the average over that period, so short peaks were higher; it is left out where there is no room.
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Wired devices have no rating and show `wired`.
 
@@ -115,6 +122,7 @@ The details of a device also show how long its point has been up, such as `Maste
 | `←` `→` | Change the range: live, 1h, 24h or 30d |
 | `s` `S` | Sort by the next or previous column: name, point, rating, current rate or the range's total |
 | `/` | Filter by device name, point or IP address |
+| `n` | Rename the selected device: edit the name, then `Enter` to rename or `Esc` to cancel; an empty name restores the automatic one |
 | `p` | Pause the selected device, or unpause it, after you confirm with `y` |
 | `r` | Restart the point the selected device is on, after you confirm with `y` |
 | `t` | Test the speed from its point to the selected device, and between the main router and that point; with Internet selected, test the internet connection and every point |
@@ -203,4 +211,4 @@ The job points at this folder, so run `install` again if you move it.
 
 ## Credits
 
-API details come from [nest-rebooter](https://github.com/joep1000/nest-rebooter) and [googlewifi-api](https://github.com/djtimca/googlewifi-api), both MIT licensed. The steps for the mesh speed test come from the [endpoint notes](https://github.com/spkon/ha_google_wifi/blob/HEAD/docs/API_ENDPOINTS.md) of ha_google_wifi, and the usage history request from its source.
+API details come from [nest-rebooter](https://github.com/joep1000/nest-rebooter) and [googlewifi-api](https://github.com/djtimca/googlewifi-api), both MIT licensed. The steps for the mesh speed test and the request to rename a device come from the [endpoint notes](https://github.com/spkon/ha_google_wifi/blob/HEAD/docs/API_ENDPOINTS.md) of ha_google_wifi, and the usage history request from its source.

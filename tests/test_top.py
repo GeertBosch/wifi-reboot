@@ -361,7 +361,7 @@ class Pausing(unittest.TestCase):
         self.assertIn("Pausing toaster-a…", self.last()[0])
         self.state.press("p")
         self.assertIn("Still busy: Pausing toaster-a", self.last()[0])
-        self.state.pause_ended("toaster-a is paused.")
+        self.state.change_ended("toaster-a is paused.")
         self.assertIn("toaster-a is paused.", self.last()[0])
         self.assertIn("r restart  ? ", self.last(now=time.time() + 60)[0])
 
@@ -413,9 +413,84 @@ class Pausing(unittest.TestCase):
         for on, pause, wanted in ((True, lambda i, on: f"{i} {on}", "a True"),
                                   (True, refuse, "Pause failed: no route"),
                                   (False, refuse, "Unpause failed: no route")):
-            self.state.pausing = "Pausing a"
+            self.state.busy = "Pausing a"
             top.pause_worker(self.state, "a", on, pause, (OSError,))
-            self.assertEqual((self.state.pausing, self.state.notice[0]), ("", wanted))
+            self.assertEqual((self.state.busy, self.state.notice[0]), ("", wanted))
+
+
+class Renaming(unittest.TestCase):
+    last = Restarting.last
+
+    def setUp(self):
+        self.state = top.State(POINTS, lambda s: s["friendlyName"], link_of, "ap1")
+        self.device = {**station("a"), "friendlyName": "Kettle"}
+        self.gone = {**station("dddd", connected=False), "friendlyName": "Unnamed device"}
+        self.state.add_live(live((self.device, 9, 0)), BASE)
+        self.state.set_history("1h", history([(60, 9, 9)], [(self.gone, [(60, 9, 0)]),
+                                                            (self.device, [(60, 9, 0)])]), BASE)
+        self.asked = []
+        self.state.rename = lambda i, name: self.asked.append((i, name))
+        self.state.selected = "a"
+
+    def press(self, *keys):
+        for key in keys:
+            self.assertFalse(self.state.press(key))
+
+    def test_typing_a_name(self):
+        self.press("n")
+        line, style = self.last()
+        self.assertIn("Rename Kettle to: Kettle▏  Enter rename  Esc cancel", line)
+        self.assertEqual(style, "sel")
+        self.press("backspace", "q", "down", "", "p", " ", "é", " ")
+        self.assertIn("to: Kettlqp é ▏", self.last()[0])
+        self.assertEqual((self.state.selected, self.state.confirm), ("a", None))
+        self.press("enter")
+        self.assertEqual((self.asked, self.state.renaming), ([("a", "Kettlqp é")], None))
+        self.assertIn("Renaming Kettle…", self.last()[0])
+        for key in "np":  # one change at a time
+            self.state.pause = self.fail
+            self.press(key)
+            self.assertIn("Still busy: Renaming Kettle", self.last()[0])
+            self.assertEqual((self.state.renaming, self.state.confirm), (None, None))
+
+    def test_cancel_and_empty_name(self):
+        self.press("n", "x", "esc")
+        self.assertEqual((self.asked, self.state.renaming), ([], None))
+        self.state.selected = "dddd"  # offline, and without a name to start from
+        self.press("n")
+        self.assertIn("to: ▏  Enter automatic name", self.last()[0])
+        self.press("enter")
+        self.assertEqual(self.asked, [("dddd", "")])
+
+    def test_nothing_to_rename(self):
+        self.state.selected = None
+        self.press("n")
+        self.assertIn("Select a device", self.last()[0])
+        self.state.selected, self.state.rename = "a", None
+        self.press("n")
+        self.assertIn("not available", self.last()[0])
+        self.assertIsNone(self.state.renaming)
+
+    def test_field_fits(self):
+        self.press("n")
+        for name in ("tv", NASTY * 3 + "end"):
+            self.state.new_name = name
+            for width in (40, 41, 60, 80, 100):
+                self.assertIn(name[-2:] + "▏", self.last(width)[0])
+
+    def test_worker_shows_the_new_name_at_once(self):
+        def refuse(i, name):
+            raise OSError("no route")
+
+        self.state.busy = "Renaming Kettle"
+        top.rename_worker(self.state, "a", "x", refuse, (OSError,))
+        self.assertEqual((self.state.busy, self.state.notice[0]), ("", "Rename failed: no route"))
+        self.state.add_live(live(), BASE + 5)  # it leaves, so it is in every kind of record
+        top.rename_worker(self.state, "a", "Pot", lambda i, name: ("done", name), (OSError,))
+        self.assertEqual(self.state.notice[0], "done")
+        self.assertEqual(self.state.left["a"][1]["friendlyName"], "Pot")
+        self.assertEqual(self.state.history["1h"]["stations"]["a"]["friendlyName"], "Pot")
+        self.assertIn("Pot", [row["name"] for row in self.state.rows()])
 
 
 class Drawing(unittest.TestCase):
@@ -794,6 +869,7 @@ if sys.argv[2] == "block":
 before = attrs()
 wifi_top.run(fetch_live, fetch_history, {"p": "Attic"}, lambda s: "kettle \\U0001F3AE",
              lambda s: "wired", (OSError,), restart=lambda point: "QUUX", pause=lambda i, on: "ZYGOTE",
+             rename=lambda i, name: (f"NAMED{name}", name),
              router="p", fetch_speeds=dict, fetch_speed_test=dict, measure=lambda point: [1, 1],
              fetch_device_speeds=dict, check_points=lambda: {"p": (300, None)})
 print("RESTORED" if attrs() == before else "CHANGED", flush=True)
@@ -1199,6 +1275,10 @@ class InATerminal(unittest.TestCase):
         t.expect("Pausekettle")
         t.send(b"y")
         t.expect("ZYGOTE")
+        t.send(b"n")
+        t.expect("Renamekettle")
+        t.send(b"q\xc3\xa9\r")
+        t.expect("NAMEDqé")
         t.send(b"/")
         t.expect("filter:")
         t.send(b"zzz")

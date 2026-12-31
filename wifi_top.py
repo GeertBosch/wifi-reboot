@@ -41,18 +41,22 @@ WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
 RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> style, worst first
 INTERNET_RATINGS = (("Great", 300e6, 30e6), ("OK", 30e6, 3e6), ("Weak", 0, 0))  # least down, up
-KEYS = ("↑↓ select  ←→ range  s sort  / find  p pause  r restart  ? help  q quit",
+KEYS = ("↑↓ select  ←→ range  s sort  / find  n rename  p pause  r restart  ? help  q quit",
+        "↑↓ ←→  s sort  / find  n rename  p pause  r restart  ? help  q quit",
+        "↑↓ select  ←→ range  s sort  / find  p pause  r restart  ? help  q quit",
         "↑↓ ←→  s sort  / find  p pause  r restart  ? help  q quit",
         "s sort  / find  p pause  r restart  ? help  q quit",
         "s sort  / find  p pause  r restart  ? q",
-        "↑↓ ←→ s / p r  ? help  q quit")  # the first that fits
+        "↑↓ ←→ s / n p r  ? help  q quit")  # the first that fits
 NOT_SELF = "Can't pause this Mac from here; use Google Home"
-NOTICE_SECONDS = 30  # how long the result of a restart, pause or test stays on screen
+NOTICE_SECONDS = 30  # how long the result of a restart, pause, rename or test stays on screen
 HELP = (
     "↑ ↓ or k j       select      PgUp PgDn Home End",
     "← →              change range: live, 1h, 24h, 30d",
     "s S              sort by the next or previous column, marked ▾ or ▴",
     "/                filter by name, point or IP; Enter keeps, Esc clears",
+    "n                rename the device, as in Google Home; Enter renames, Esc cancels, and "
+    "an empty name brings back the automatic one",
     "p                pause or unpause the internet access of the device; asks first",
     "r                restart the point of the selected device; asks first",
     "t                test the speed from its point to the selected device, and between the "
@@ -437,10 +441,13 @@ class State:
         self.help_top = 0
         self.restart = None  # function that starts restarting a point, given its id
         self.pause = None  # function that starts (un)pausing: station id, True to pause
+        self.rename = None  # function that starts renaming: station id, name ("" for automatic)
+        self.renaming = None  # (station id, name) of the device whose new name is being typed
+        self.new_name = ""
         self.is_self = lambda station: False  # is it the computer this runs on?
         self.confirm = None  # what y does: "restart", "pause" or "unpause", id, name
         self.restarting = None  # id of the point being restarted
-        self.pausing = ""  # what is being done, such as "Pausing toaster"
+        self.busy = ""  # what is being done, such as "Pausing toaster"; one change at a time
         self.notice = ("", 0)  # text, and when it goes away
         self.test = None  # function that starts speed tests, given what test_targets returns
         self.testing = False
@@ -719,6 +726,9 @@ class State:
                 return False
             if self.help:
                 return self.press_help(key)
+            if self.renaming:
+                self.press_renaming(key)
+                return False
             if self.typing and self.press_typing(key):
                 return False
             moves = {"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -self.page,
@@ -737,6 +747,8 @@ class State:
                 self.sort = sorts[at % len(sorts)]
             elif key == "/":
                 self.typing = True
+            elif key == "n":
+                self.ask_name()
             elif key == "p":
                 self.ask_pause()
             elif key == "r":
@@ -777,8 +789,8 @@ class State:
         station, online = self.stations().get(self.selected, (None, False))
         if not self.pause:
             self.tell("Pausing devices is not available")
-        elif self.pausing:
-            self.tell(f"Still busy: {self.pausing}")
+        elif self.busy:
+            self.tell(f"Still busy: {self.busy}")
         elif not station:
             self.tell("Select a device first, to pause it")
         elif not online:
@@ -788,6 +800,45 @@ class State:
         else:
             self.confirm = ("unpause" if paused(station, 0) else "pause", station["id"],
                             self.label(self.name, station))
+
+    def ask_name(self):
+        """Handle n: let the user type a new name for the selected device."""
+        station, _ = self.stations().get(self.selected, (None, False))
+        if not self.rename:
+            self.tell("Renaming devices is not available")
+        elif self.busy:
+            self.tell(f"Still busy: {self.busy}")
+        elif not station:
+            self.tell("Select a device first, to rename it")
+        else:
+            self.renaming = station["id"], self.label(self.name, station)
+            name = station.get("friendlyName")
+            self.new_name = name if isinstance(name, str) and name != "Unnamed device" else ""
+
+    def press_renaming(self, key):
+        """Keys that edit the new name; other special keys do nothing."""
+        if key == "enter":
+            (i, name), self.renaming = self.renaming, None
+            self.notice = ("", 0)
+            self.busy = f"Renaming {name}"
+            self.rename(i, self.new_name.strip())
+        elif key == "esc":
+            self.renaming = None
+        elif key == "backspace":
+            self.new_name = self.new_name[:-1]
+        elif len(key) == 1 and (key.isprintable() or unicodedata.category(key) == "Cf"):
+            self.new_name += key  # Cf has the joiners inside some emoji
+
+    def renamed(self, i, name):
+        """Show a new name now, as Google's usage history is fetched only every 10 minutes."""
+        with self.lock:
+            for stations in (self.live_stations,
+                             *(history["stations"] for history in self.history.values())):
+                if i in stations:
+                    stations[i] = {**stations[i], "friendlyName": name}
+            if i in self.left:
+                when, station = self.left[i]
+                self.left[i] = when, {**station, "friendlyName": name}
 
     def test_targets(self):
         """What t tests: (ids of devices and points, None for the internet; why there are none)."""
@@ -846,12 +897,12 @@ class State:
             self.restarting = i
             self.restart(i)
         else:
-            self.pausing = f"{'Pausing' if action == 'pause' else 'Unpausing'} {name}"
+            self.busy = f"{'Pausing' if action == 'pause' else 'Unpausing'} {name}"
             self.pause(i, action == "pause")
 
-    def pause_ended(self, message):
+    def change_ended(self, message):
         with self.lock:
-            self.pausing = ""
+            self.busy = ""
             self.tell(message)
 
     def restarted(self, message):
@@ -1246,6 +1297,19 @@ def question(state, room):
     return "Restart " + pad(name, max(1, room - 8 - len(ending))).rstrip() + ending
 
 
+def name_field(state, room):
+    """What n asks, with as much of the old name and the keys as fits."""
+    typed = clean(state.new_name) + "▏"
+    enter = "Enter rename" if state.new_name.strip() else "Enter automatic name"
+    for start, keys in ((f"Rename {state.renaming[1]} to: ", f"  {enter}  Esc cancel"),
+                        ("New name: ", f"  {enter}  Esc cancel"), ("New name: ", "")):
+        if text_width(start + typed + keys) <= room:
+            return start + typed + keys
+    while text_width(start + typed) > room:  # keep the end, where the typing happens
+        typed = typed[1:]
+    return start + typed
+
+
 def keys_room(state, width):
     """Width for the keys in the bottom border: up to the details, if those are shown."""
     return width - 4 - panel_width(width) - 4 if state.panel else width - 6
@@ -1256,10 +1320,12 @@ def footer(state, width, now):
     room = width - 6
     if state.confirm:
         return question(state, room)
+    if state.renaming:
+        return name_field(state, room)
     if not state.typing:
         text, until = state.notice
         if now >= until or not text:
-            text = (f"{state.pausing}…" if state.pausing
+            text = (f"{state.busy}…" if state.busy
                     else f"Restarting {clean(state.points[state.restarting])}…"
                     if state.restarting else "")
         if text:
@@ -1287,7 +1353,8 @@ def last_line(state, width, now):
     text = footer(state, width, now)
     [(line, _)] = rule(width, "└", "┘", text)
     # The label goes below the details, as t replaces the possibly old speeds in there.
-    label = test_label(state, now) if state.panel and not state.confirm else ""
+    asking = state.confirm or state.renaming
+    label = test_label(state, now) if state.panel and not asking else ""
     room = keys_room(state, width)
     if text_width(text) > room and label not in ("", "t test") and not (state.typing or state.filter):
         text = pad(text, room)  # a message gives way to the status of a test, but not to a key
@@ -1299,7 +1366,7 @@ def last_line(state, width, now):
         start = f"└─ {text} " if text else "└"
         start += "─" * (column - text_width(start)) + f"┴─ {label} "
         line = start + "─" * (width - 1 - text_width(start)) + "┘"
-    return [(line, "sel" if state.confirm else "")]
+    return [(line, "sel" if asking else "")]
 
 
 def help_frame(state, width, height):
@@ -1478,7 +1545,17 @@ def restart_worker(state, point, restart, errors):
 
 def pause_worker(state, station, on, pause, errors):
     """Pause or unpause a device and show how that went."""
-    state.pause_ended(outcome("Pause" if on else "Unpause", lambda: pause(station, on), errors))
+    state.change_ended(outcome("Pause" if on else "Unpause", lambda: pause(station, on), errors))
+
+
+def rename_worker(state, station, name, rename, errors):
+    """Rename a device and show how that went."""
+    def change():
+        message, new = rename(station, name)
+        state.renamed(station, new)
+        return message
+
+    state.change_ended(outcome("Rename", change, errors))
 
 
 def test_worker(state, targets, measure, refresh, errors):
@@ -1601,7 +1678,8 @@ def avoid_repeat():
 
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
         fetch_speeds=None, restart=None, pause=None, is_self=None, check_points=None,
-        fetch_speed_test=None, measure=None, fetch_device_speeds=None, network=""):
+        fetch_speed_test=None, measure=None, fetch_device_speeds=None, network="",
+        rename=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
@@ -1614,6 +1692,8 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     the given id, between the device with that id and its point, or of the internet
     connection if it is None. The results come from fetch_speeds, fetch_device_speeds and
     fetch_speed_test, which it needs. network is the name to show for the Wi-Fi network.
+    rename gives the device with the given id a name, or its automatic one if that is empty,
+    and returns a message and the name it has now.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1631,6 +1711,9 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     if pause:
         state.pause = lambda station, on: threading.Thread(
             target=pause_worker, args=(state, station, on, pause, errors), daemon=True).start()
+    if rename:
+        state.rename = lambda station, name: threading.Thread(
+            target=rename_worker, args=(state, station, name, rename, errors), daemon=True).start()
     stop = threading.Event()
     fetches = {rng: fetch_live if rng == "live" else fetch_history for rng in RANGES}
     if fetch_speeds:

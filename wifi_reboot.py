@@ -17,6 +17,8 @@
   reboot     restart the whole network now; --point NAME to restart one point
   pause      cut off a device's internet access until you unpause it: pause NAME
   unpause    give a paused device its internet access back: unpause NAME
+  rename     rename a device, as in Google Home: rename NAME NEW_NAME;
+             --reset instead of a new name to go back to the automatic one
   install    run every night at 03:00 (launchd); --hour to change
   uninstall  remove the nightly job
 
@@ -910,7 +912,8 @@ def cmd_top(_):
                      lambda point: restart_point(by_id[point], source.call),
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
                      lambda: check_points(aps), source.speed_test, measure,
-                     source.device_speeds, network)
+                     source.device_speeds, network,
+                     lambda i, name: rename_station(i, name, source))
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
 
@@ -1135,6 +1138,47 @@ def cmd_unpause(args):
     cmd_pause(args, pause=False)
 
 
+def rename_station(i, name, source):
+    """Rename a device, or restore its automatic name if name is empty, and wait until
+    Google shows it: (a message about the result, the name Google has now)."""
+    station = source.stations().get(i)
+    if not station:
+        raise Failure("this device is no longer in Google's list")
+    old, before = station_name(station), station.get("friendlyName", "")
+    name = " ".join(name.split())
+    wanted = name or station.get("automaticFriendlyName", "")
+    if before == wanted:
+        return f"{old} already has {'that' if name else 'its automatic'} name.", before
+    path = f"/groups/{source.cfg['group_id']}/stations/{i}/stationName?prettyPrint=false"
+    if name:
+        source.call("PUT", path, {"name": name})
+    else:
+        source.call("DELETE", path)
+    new = station
+
+    def changed():
+        nonlocal new
+        try:
+            new = source.stations().get(i, station)
+        except Failure:  # the change itself was accepted, so just look again
+            return False
+        # Not only the wanted name: Google might store it in another form.
+        return new.get("friendlyName", "") != before
+
+    if not wait_for(changed, 30, every=1):
+        raise Failure(f"Google accepted it, but still shows {old} after 30 seconds.")
+    return f"{old} is now called {station_name(new)}.", new.get("friendlyName", "")
+
+
+def cmd_rename(args):
+    if not args.reset and not args.new_name.strip():
+        raise Failure("The new name is empty. To restore the automatic name, use --reset.")
+    cfg = load()
+    source = UsageSource(cfg, access_token(cfg))
+    i = find_station(source.stations(), args.name)["id"]
+    print(rename_station(i, "" if args.reset else args.new_name, source)[0])
+
+
 def launchctl(*args):
     return subprocess.run(["launchctl", *args], capture_output=True, text=True)
 
@@ -1170,11 +1214,15 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("setup", "check", "ping", "speed", "top", "monitor", "reboot", "pause",
-                 "unpause", "install", "uninstall"):
+                 "unpause", "rename", "install", "uninstall"):
         sub.add_parser(name)
-    for name in ("pause", "unpause"):
+    for name in ("pause", "unpause", "rename"):
         sub.choices[name].add_argument("name", metavar="NAME",
                                        help="the device's name or IP address")
+    sub.choices["rename"].add_argument("new_name", metavar="NEW_NAME", nargs="?",
+                                       help="what to call it from now on")
+    sub.choices["rename"].add_argument("--reset", action="store_true",
+                                       help="restore the automatic name instead")
     sub.choices["reboot"].add_argument("--scheduled-hour", type=int, help=argparse.SUPPRESS)
     sub.choices["reboot"].add_argument("--point", metavar="NAME",
                                        help="only restart this point, such as 'Living Room' "
@@ -1196,6 +1244,8 @@ def main():
     sub.choices["monitor"].add_argument("--interval", type=positive, default=10,
                                         help="seconds between checks (default 10)")
     args = p.parse_args()
+    if args.cmd == "rename" and args.reset == (args.new_name is not None):
+        sub.choices["rename"].error("give either a new name or --reset")
     try:
         globals()[f"cmd_{args.cmd}"](args)
     except (Failure, requests.RequestException) as e:
