@@ -11,8 +11,8 @@
              only between the main router and that point
   top        show internet usage per device, live and over the last hour, day or
              month, full screen; q to quit
-  monitor    list the devices online, then log joins, leaves and moves until
-             Ctrl-C; --once to only list, --all to also log offline entries
+  monitor    list the devices online, then log joins, leaves, moves and
+             renames until Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
   reboot     restart the whole network now; --point NAME to restart one point
   pause      cut off a device's internet access until you unpause it: pause NAME
@@ -733,7 +733,26 @@ class ListHistory:
         self.gone = {}  # id: time it disappeared
         self.returns = {}  # id: number of times it came back
         self.online = {}  # id: clock time it was last seen online
+        self.names = {}  # id: (Google's name, own name, name as shown) when last listed
         self.note_online(found)
+        self.renames(found)
+
+    def renames(self, new):
+        """Messages for devices with another name than when they were last listed.
+
+        Offline ones count too. A name that only comes from the device's hostname doesn't,
+        as Google can leave that out.
+        """
+        out = []
+        for i, s in new.items():
+            name = s.get("friendlyName", ""), own_name(s), station_name(s)
+            before = self.names.get(i, name)
+            if name[0] != before[0] and name[1] != before[1]:
+                automatic = name[0] == s.get("automaticFriendlyName")
+                out.append(f"RENAMED      {before[2]} -> {name[2]}"
+                           + ("  (automatic name)" if automatic else ""))
+            self.names[i] = name
+        return sorted(out)
 
     def note_online(self, found):
         self.online.update((i, time.time()) for i, s in found.items() if s.get("connected"))
@@ -955,7 +974,9 @@ def cmd_monitor(args):
                 # Mid-move, Google briefly lists a device at the main router with
                 # no band. Keep its old place until the new one is known.
                 now[i] = online[i] if i in online and station_link(s) == "?" else s
-            messages = station_changes(online, now, found, history, points, vendors)
+            # Renames first, as the other messages can have the new name.
+            messages = history.renames(new)
+            messages += station_changes(online, now, found, history, points, vendors)
             entries = history.update(found, new)  # always, to keep the history right
             for msg in messages + (entries if args.all else []):
                 log(msg)
