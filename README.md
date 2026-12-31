@@ -98,6 +98,15 @@ While the Mac is on the same network, `top` asks every point for its status page
 - **Red**: the point is down. It hasn't answered for about 15 seconds, while other points do.
 - **Yellow**: the point started less than 30 minutes ago, so Google's list of the devices on it [may be wrong](#google-data). It isn't yellow for a device whose speed was tested there since the point started, with `t` or in Google Home: only the point that a device is really on can test it.
 
+For a minute after a change, `top` also colors:
+
+- **The name of a device that joined**: green.
+- **The name of a device that left, and `offline` as its point**: dark red. The device stays in the list for that minute, even if it has no usage in the range.
+- **The point of a device that moved to it**: green, unless that point is down.
+- **A point that turned `unknown`**: dark red, such as for a device that switched from Wi-Fi to a cable.
+
+Only changes that `top` sees itself count, so nothing is colored when it starts, or after a gap of a minute or more in the data, such as when the Mac was asleep. The selected row has no colors.
+
 The details of a device also show how long its point has been up, such as `Master Bedroom · 5m uptime`. A measured speed is yellow if the point has restarted since that test.
 
 | Key | What it does |

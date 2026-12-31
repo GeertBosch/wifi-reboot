@@ -201,6 +201,8 @@ class Devices(unittest.TestCase):
         self.assertEqual(sorted(rows), ["a", "b", "c"])
         self.assertEqual((rows["a"]["point"], rows["a"]["rating"]), ("offline", ("", "")))
         self.state.press("left")
+        self.assertEqual(sorted(names(self.state)), ["a", "b", "c"])  # they just left
+        self.state.add_live(live((self.b, 1, 1)), BASE + 5 + top.RECENT_CHANGE)
         self.assertEqual(names(self.state), ["b"])
 
     def test_selection_follows_the_device(self):
@@ -214,6 +216,7 @@ class Devices(unittest.TestCase):
         self.state.add_live(live((self.b, 1, 1)), BASE + 5)
         self.state.press("left")
         self.assertEqual(self.state.selected, "a")  # offline, with usage in 1h
+        self.state.add_live(live((self.b, 1, 1)), BASE + 5 + top.RECENT_CHANGE)
         self.state.press("left")
         self.assertIsNone(self.state.selected)
 
@@ -874,7 +877,7 @@ class PointStatus(unittest.TestCase):
         self.assertEqual(self.styles("Greenhouse"), ["weak", "weak"])  # the list and the points
         self.state.selected = "a"
         self.assertIn("Greenhouse · down", text(top.frame(self.state, 100, 34, BASE)))
-        self.assertIn([("point     ", "dim"), ("Greenhouse · ", ""), ("down", "weak")],
+        self.assertIn([("point     ", "dim"), ("Greenhouse", ""), (" · ", ""), ("down", "weak")],
                       top.details(self.state, 40, 11, BASE))
         self.state.set_points({**answer, "ap2": (60, None)}, BASE)  # it is back
         self.assertEqual(self.state.point_status("ap2", BASE), ("60s", "ok"))
@@ -917,6 +920,93 @@ class PointStatus(unittest.TestCase):
         self.state.points = {**POINTS, "ap2": "Greenhouse at the back of the garden"}
         for width in range(76, 101):  # the name gives way to the uptime
             self.assertRegex(text(top.frame(self.state, width, 34, BASE)), r"point +Green.*… · up 30m +│")
+
+
+class Changes(unittest.TestCase):
+    def setUp(self):
+        self.state = top.State(POINTS, name_of, link_of, "ap1")
+        self.state.range = "live"
+        self.a, self.b = station("a"), station("b", "ap2")
+        self.add(0, self.a, self.b)
+
+    def add(self, t, *devices):
+        self.state.add_live(live(*((s, 1, 1) for s in devices)), BASE + t)
+
+    def styles(self, name, t):
+        """The styles of a device's name and point in the list; None if it isn't there."""
+        for line in top.frame(self.state, 100, 34, BASE + t):
+            if len(line) > 2 and name in line[1][0]:
+                return line[1][1], line[2][1]
+
+    def test_nothing_stands_out_at_the_start_or_after_a_gap(self):
+        self.assertEqual(self.styles("toaster-a", 0), ("", ""))
+        self.add(top.RECENT_CHANGE, station("a", "ap2"), station("new"))
+        self.assertEqual(self.styles("toaster-a", 60), ("", ""))
+        self.assertEqual(self.styles("toaster-new", 60), ("", ""))
+        self.assertIsNone(self.styles("toaster-b", 60))
+
+    def test_joined(self):
+        for offline in ((), (station("new", connected=False),)):  # listed before, or not
+            self.setUp()
+            self.add(5, self.a, self.b, *offline)
+            self.add(10, self.a, self.b, station("new"))
+            self.assertEqual(self.styles("toaster-new", 69), ("great", ""))
+            self.assertEqual(self.styles("toaster-new", 70), ("", ""))
+            self.assertEqual(self.styles("toaster-a", 10), ("", ""))
+
+    def test_left(self):
+        for offline in ((), (station("b", "ap2", False),)):  # still listed, or not
+            self.setUp()
+            self.add(5, self.a, *offline)
+            self.assertEqual(self.styles("toaster-b", 5), ("left", "left"))
+            self.add(50, self.a, *offline)
+            self.assertEqual(self.styles("toaster-b", 64), ("left", "left"))
+            self.add(65, self.a, *offline)
+            self.assertIsNone(self.styles("toaster-b", 65))
+        self.setUp()
+        self.add(5, self.a)
+        self.state.selected = "b"
+        self.assertEqual(self.styles("toaster-b", 5), ("sel", "sel"))
+        self.assertIn([("status    ", "dim"), ("offline", "left")],
+                      top.details(self.state, 40, 11, BASE + 5))
+        self.add(10, self.a, self.b)
+        self.state.selected = None
+        self.assertEqual(self.styles("toaster-b", 10), ("great", ""))
+        self.add(15, self.a)
+        self.assertEqual(self.styles("toaster-b", 15), ("left", "left"))
+
+    def test_moved(self):
+        moved = station("a", "ap2")
+        self.add(5, moved, self.b)
+        self.assertEqual(self.styles("toaster-a", 64), ("", "great"))
+        self.assertEqual(self.styles("toaster-a", 65), ("", ""))
+        self.state.selected = "a"
+        self.assertIn([("point     ", "dim"), ("Greenhouse", "great"), ("", ""), ("", "")],
+                      top.details(self.state, 40, 11, BASE + 5))
+        self.state.selected = None
+        self.state.set_points({"ap1": (9000, None), "ap2": (60, None)}, BASE + 5)
+        self.assertEqual(self.styles("toaster-a", 5), ("", "great"))
+        self.assertEqual(self.styles("toaster-b", 5), ("", "ok"))
+        self.state.missed["ap2"] = top.MISSES
+        self.assertEqual(self.styles("toaster-a", 5), ("", "weak"))
+
+    def test_moved_while_briefly_offline_or_to_a_cable(self):
+        self.add(5, self.b)
+        self.add(10, station("a", "ap2"), self.b)
+        self.assertEqual(self.styles("toaster-a", 10), ("great", "great"))
+        self.add(15, station("a", "ap2"), {**self.b, "connectionType": "WIRED"})
+        self.assertEqual(self.styles("toaster-b", 74), ("", "left"))
+        self.assertEqual(self.styles("toaster-b", 75), ("", ""))
+        self.state.selected = "b"
+        self.assertIn([("point     ", "dim"), ("unknown", "left"), ("", ""), ("", "")],
+                      top.details(self.state, 40, 11, BASE + 15))
+
+    def test_offline_for_longer_is_dim(self):
+        self.state.range = "1h"
+        self.state.set_history("1h", history([(60, 5, 5)], [(self.b, [(60, 5, 5)])]), BASE)
+        self.add(5, self.a)
+        self.assertEqual(self.styles("toaster-b", 64), ("left", "left"))
+        self.assertEqual(self.styles("toaster-b", 65), ("dim", "dim"))
 
 
 class SpeedTests(unittest.TestCase):

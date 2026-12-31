@@ -35,6 +35,7 @@ PANEL_FAIR = 36  # what the details keep before the charts get a column for ever
 PANEL_AGED = 40  # from this width, the list of points shows how old the speeds are
 MISSES = 3  # failed checks in a row before a point counts as down; busy ones can miss one
 RECENT_BOOT = 1800  # seconds; Google can list devices on the wrong point for this long
+RECENT_CHANGE = 60  # seconds that a device that joined, left or moved stands out
 LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
 WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
@@ -70,6 +71,10 @@ HELP = (
     "started less than 30 minutes ago; Google can then still list devices on the wrong point. "
     "It isn't yellow for a device that was tested there since, as that proves it is right. "
     "A speed in yellow was measured before the point last started.",
+    "",
+    "For a minute, the name of a device that joined is green, and that of one that left is dark "
+    "red, as is the word offline. The point of a device that moved to it is green for as long, "
+    "or dark red if the point is now unknown.",
     "",
     "Rates are bits per second (k = 1,000, M = 1,000,000). Totals are bytes, decimal.",
     "",
@@ -406,6 +411,8 @@ class State:
         self.lock = threading.RLock()
         self.samples = deque(maxlen=MAX_SAMPLES)
         self.live_stations = {}
+        self.joined, self.moved = {}, {}  # station id -> when, for recent changes
+        self.left = {}  # station id -> (when, its last record while online), if recent
         self.quality, self.mesh = {}, {}  # ratings by station and by point id
         self.speeds = None  # mesh speed tests by point id, once loaded
         self.device_speeds = {}  # speed tests by station id
@@ -445,10 +452,54 @@ class State:
         quality, mesh = parse_quality(response)
         with self.lock:
             self.quality, self.mesh = quality, mesh
+            self.note_changes(stations, now)
             self.samples.append(sample)
             self.live_stations = stations
             self.updated["live"] = now
             self.errors.pop("live", None)
+
+    def note_changes(self, stations, now):
+        """Remember which devices joined, left or moved since the last sample."""
+        since = now - RECENT_CHANGE
+        self.joined = {i: t for i, t in self.joined.items() if t > since}
+        self.moved = {i: t for i, t in self.moved.items() if t > since}
+        self.left = {i: found for i, found in self.left.items() if found[0] > since}
+        if not self.samples or self.samples[-1]["t"] <= since:
+            return  # nothing to compare with, or too old to tell when things changed
+        old, new = ({i: s for i, s in group.items() if s.get("connected")}
+                    for group in (self.live_stations, stations))
+        for i in old.keys() - new.keys():
+            self.left[i] = now, old[i]
+            self.joined.pop(i, None)
+            self.moved.pop(i, None)
+        for i, station in new.items():
+            before = old.get(i)
+            if not before:
+                self.joined[i] = now
+                before = self.left.pop(i, (0, None))[1]  # it may be back on another point
+            point = point_id(station)
+            was = point_id(before) if before else point
+            if point != was and (point in self.points or was in self.points):
+                self.moved[i] = now
+
+    def name_style(self, station, now):
+        """The style for the name of a device, given its id: did it just join or leave?"""
+        if now - self.joined.get(station, -math.inf) < RECENT_CHANGE:
+            return "great"
+        return "left" if now - self.left.get(station, (-math.inf,))[0] < RECENT_CHANGE else ""
+
+    def point_style(self, station, point, now):
+        """The style for the point a device is on, given their ids, or for "offline".
+
+        A point that is down matters more than that the device just moved to it. That it
+        started recently doesn't: Google has just updated where the device is.
+        """
+        if self.name_style(station, now) == "left":
+            return "left"
+        style = self.device_point_status(station, point, now)[1]
+        if style == "weak" or now - self.moved.get(station, -math.inf) >= RECENT_CHANGE:
+            return style
+        return "great" if point in self.points else "left"
 
     def set_speeds(self, response, now):
         speeds = parse_speeds(response)
@@ -571,6 +622,8 @@ class State:
                 out[i] = (s, not self.samples and bool(s.get("connected")))
         for i, s in self.live_stations.items():
             out[i] = (s, bool(s.get("connected")))
+        for i, (_, s) in self.left.items():
+            out.setdefault(i, (s, False))  # Google may not list it anymore
         return out
 
     def recent(self):
@@ -618,7 +671,7 @@ class State:
         rows = []
         for i, (s, online) in self.stations().items():
             used = total(history["dev"].get(i, [])) if history else (0, 0)
-            if not online and not sum(used):
+            if not online and not sum(used) and i not in self.left:
                 continue
             point = point_label(s, self.points) if online else "offline"
             row = {"id": i, "name": self.label(self.name, s), "point": clean(point),
@@ -870,12 +923,17 @@ def columns(width, rng):
 def table_row(c, marker, name, point, rated, cells, style=""):
     """One line of the table.
 
-    point and rated are a (text, style); cells are the ↓ now, ↑ now, ↓ total and ↑ total texts.
-    "paused" as a cell stands out.
+    name, point and rated are a (text, style); cells are the ↓ now, ↑ now, ↓ total and
+    ↑ total texts.
+    "paused" as a cell stands out. The styles of the name and the point show
+    even if the line is dim.
     """
-    out = [(marker + pad(name, c["name"] - 1) + " ", style)]
+    def over(own):
+        return style if style == "sel" else own or style
+
+    out = [(marker + pad(name[0], c["name"] - 1) + " ", over(name[1]))]
     if c["point"]:
-        out.append((pad(point[0], c["point"] - 1) + " ", style or point[1]))
+        out.append((pad(point[0], c["point"] - 1) + " ", over(point[1])))
     if c["rating"]:
         out.append((pad(rated[0], c["rating"]), style or rated[1]))
     for n, text in enumerate(cells):
@@ -1058,6 +1116,9 @@ def device_details(state, station, online, width, now):
     point_name = clean(point_label(station, state.points)) if online else ""
     status, status_style = (state.device_point_status(station["id"], point, now) if online
                             else ("", ""))
+    changed = state.point_style(station["id"], point, now)
+    if changed not in ("great", "left"):  # any other style is for the note
+        changed = ""
     if status:
         room = width - 10
         note = "down" if status == "down" else f"{status} uptime"
@@ -1073,11 +1134,12 @@ def device_details(state, station, online, width, now):
     if tested:
         speed += f" · {tested} ago"
     to_device = state.to_device(station, now) if online else ("", "")
-    fields = [("status", [(paused(station, now), "ok") if online else ("offline", "")]),
+    fields = [("status", [(paused(station, now), "ok") if online else ("offline", changed)]),
               ("last seen", [("" if online else last_seen(station), "")]),
               ("device", device),
               ("link", [(link, "")]),
-              ("point", [(point_name + (" · " if note else ""), ""), (note, status_style)]),
+              ("point", [(point_name, changed),
+                         (" · " if note else "", ""), (note, status_style)]),
               ("to device", [to_device]),
               ("to router", [(speed, speed_style)]),
               ("IP", [(ip, "")]),
@@ -1290,7 +1352,7 @@ def main_frame(state, width, height, now):
     if mark == "name":
         unit = next((t for t in (f"name▴ · {unit}", "name▴ · bit/s")
                      if len(t) < c["name"]), "name▴")
-    heading = table_row(c, "  ", unit, ("point" + ("▴" if mark == "point" else ""), ""),
+    heading = table_row(c, "  ", (unit, ""), ("point" + ("▴" if mark == "point" else ""), ""),
                         ("rating" + ("▾" if mark == "rating" else ""), ""), titles, "bold")
 
     net = state.samples[-1]["net"] if state.samples else None
@@ -1301,7 +1363,7 @@ def main_frame(state, width, height, now):
     else:
         cells += [amount(n) for n in total(history["wan"])] if history else ["…", "…"]
     up = "online" if net and "live" not in state.errors else ""
-    internet = table_row(c, "▶ " if at == 0 else "  ", "Internet", (up, ""),
+    internet = table_row(c, "▶ " if at == 0 else "  ", ("Internet", ""), (up, ""),
                          internet_rating(state.speed_test), cells,
                          "sel" if at == 0 else "")
 
@@ -1323,9 +1385,9 @@ def main_frame(state, width, height, now):
         cells += ["", ""] if live else (
             [amount(v) for v in row["total"]] if history else ["…", "…"])
         style = "sel" if n == at else "" if row["online"] else "dim"
-        out.append(boxed(table_row(c, "▶ " if n == at else "  ", row["name"],
-                                   (row["point"],
-                                    state.device_point_status(row["id"], row["on"], now)[1]),
+        out.append(boxed(table_row(c, "▶ " if n == at else "  ",
+                                   (row["name"], state.name_style(row["id"], now)),
+                                   (row["point"], state.point_style(row["id"], row["on"], now)),
                                    row["rating"], cells, style), width))
     empty = "no device matches" if state.filter else "no devices"
     if not loaded:
@@ -1457,15 +1519,17 @@ def test_worker(state, targets, measure, refresh, errors):
 
 def styles():
     out = {"": 0, "bold": curses.A_BOLD, "sel": curses.A_REVERSE, "dim": curses.A_DIM,
-           "down": 0, "up": 0, "great": 0, "ok": 0, "weak": curses.A_BOLD}
+           "down": 0, "up": 0, "great": 0, "ok": 0, "weak": curses.A_BOLD, "left": 0}
     if "NO_COLOR" not in os.environ:
         try:
             curses.use_default_colors()
+            dark_red = 124 if curses.COLORS >= 256 else curses.COLOR_RED
             for n, (style, color) in enumerate((("down", curses.COLOR_CYAN),
                                                 ("up", curses.COLOR_MAGENTA),
                                                 ("great", curses.COLOR_GREEN),
                                                 ("ok", curses.COLOR_YELLOW),
-                                                ("weak", curses.COLOR_RED)), 1):
+                                                ("weak", curses.COLOR_RED),
+                                                ("left", dark_red)), 1):
                 curses.init_pair(n, color, -1)
                 out[style] |= curses.color_pair(n)
         except curses.error:
