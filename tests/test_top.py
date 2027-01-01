@@ -1077,6 +1077,17 @@ class Changes(unittest.TestCase):
         self.assertIn([("point     ", "dim"), ("unknown", "left"), ("", ""), ("", "")],
                       top.details(self.state, 40, 11, BASE + 15))
 
+    def test_no_move_while_the_band_is_unknown(self):
+        self.state.link = lambda s: s.get("band", "5 GHz")
+        between = {**station("b"), "band": "?"}
+        self.add(5, self.a, between)  # on the main router, for a moment
+        self.assertEqual(self.styles("toaster-b", 5), ("", ""))
+        self.add(10, self.a, self.b)
+        self.assertEqual(self.styles("toaster-b", 10), ("", ""))
+        self.add(15, self.a, between)
+        self.add(20, self.a, station("b"))
+        self.assertEqual(self.styles("toaster-b", 20), ("", "great"))
+
     def test_offline_for_longer_is_dim(self):
         self.state.range = "1h"
         self.state.set_history("1h", history([(60, 5, 5)], [(self.b, [(60, 5, 5)])]), BASE)

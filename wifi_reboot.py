@@ -10,8 +10,8 @@
              --internet or --mesh to run only that part, --point NAME to test
              only between the main router and that point
   top        show internet usage per device, live and over the last hour, day or
-             month, full screen; q to quit
-  monitor    list the devices online, then log joins, leaves, moves and
+             month, full screen; q to quit. Logs the same changes as monitor
+  monitor    list the devices online, then show and log joins, leaves, moves and
              renames until Ctrl-C; --once to only list, --all to also log offline entries
              appearing in and disappearing from Google's list
   reboot     restart the whole network now; --point NAME to restart one point
@@ -28,11 +28,13 @@ github.com/spkon/ha_google_wifi.
 """
 import argparse
 import curses
+import fcntl
 import getpass
 import json
 import os
 import plistlib
 import random
+import queue
 import re
 import secrets
 import statistics
@@ -53,6 +55,7 @@ import wifi_top
 HERE = Path(__file__).resolve().parent
 CONFIG = Path.home() / ".config/wifi-reboot/config.json"
 LOG = Path.home() / "Library/Logs/wifi-reboot.log"
+EVENT_LOG = Path.home() / "Library/Logs/wifi-monitor.log"
 LABEL = "local.wifi-reboot"
 PLIST = Path.home() / f"Library/LaunchAgents/{LABEL}.plist"
 API = "https://googlehomefoyer-pa.googleapis.com/v2"
@@ -61,6 +64,8 @@ VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
 ROUTER_IP = "192.168.86.1"
 PING_ROUNDS = 10
 PINGS_PER_ROUND = 5
+LIST_SECONDS = 60  # between fetches of the whole device list, by top and monitor
+SUMMARY_MINUTES = 10
 BUSY_MBPS = 20  # ping notes traffic above this
 # macOS runs a missed job when the Mac next wakes. Never let that turn into a
 # mid-morning restart: scheduled runs only act this long after the set hour.
@@ -71,8 +76,12 @@ class Failure(Exception):
     pass
 
 
+def stamped(msg):
+    return f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+
+
 def log(msg):
-    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+    print(stamped(msg), flush=True)
 
 
 def load():
@@ -616,11 +625,6 @@ def cmd_speed(args):
         raise Failure(f"Could not test: {', '.join(failed)}")
 
 
-def stations(group_id, token):
-    res = api("GET", f"/groups/{group_id}/stations?prettyPrint=false", token)
-    return remember_names({s["id"]: s for s in res.get("stations", [])})
-
-
 def mac_addresses(ips):
     """{IP: MAC} for devices on the local network; Google hides MACs."""
     # A ping makes this Mac look up the MAC, even if the device ignores the ping.
@@ -733,22 +737,14 @@ def duration(seconds):
     return f"{seconds}s"
 
 
-def last_activity(s):
-    """How long ago Google last saw the device online, or None if it has no record."""
-    if s.get("connected"):
-        return "online now"
-    try:
-        seen = datetime.strptime(s.get("lastSeen", "")[:19], "%Y-%m-%dT%H:%M:%S")
-    except ValueError:
-        return None
-    if seen.year < 2000:  # Google sends 1970 when it has no record
-        return None
-    age = datetime.now(timezone.utc) - seen.replace(tzinfo=timezone.utc)
-    return f"last active {duration(age.total_seconds())} ago"
+def last_seen(s):
+    """When Google last saw an offline device online, or None if it has no record."""
+    t = wifi_top.timestamp(s.get("lastSeen"))
+    return t if t and t > 365 * 86400 else None  # Google sends 1970 when it has no record
 
 
 class ListHistory:
-    """When entries entered and left Google's list while the monitor was running."""
+    """When entries entered and left Google's list while this program was running."""
 
     def __init__(self, found):
         self.start = time.monotonic()
@@ -780,19 +776,16 @@ class ListHistory:
     def note_online(self, found):
         self.online.update((i, time.time()) for i, s in found.items() if s.get("connected"))
 
-    def activity(self, s):
-        """Last activity according to Google, or else to this monitor."""
-        known = last_activity(s)
-        if known:
-            return known
-        if s["id"] in self.online:
-            return f"last active {duration(time.time() - self.online[s['id']])} ago"
+    def activity(self, i, s):
+        """Last activity of an offline device, according to Google or to this program."""
+        times = [t for t in (last_seen(s), self.online.get(i)) if t]
+        if times:
+            return f"last active {duration(time.time() - max(times))} ago"
         return f"never online in {duration(time.monotonic() - self.start)} of monitoring"
 
     def update(self, old, new):
         """Record the difference and return messages about offline entries."""
         now, out = time.monotonic(), []
-        self.note_online(new)
         for i in new.keys() - old.keys():
             self.listed[i] = now
             if i in self.gone:
@@ -802,7 +795,7 @@ class ListHistory:
                 note = "first time since monitoring began"
             if not new[i].get("connected"):  # otherwise it is reported as JOINED
                 out.append(f"APPEARED     {station_name(new[i])}  "
-                           f"{self.activity(new[i])}  ({note})")
+                           f"{self.activity(i, new[i])}  ({note})")
         for i in old.keys() - new.keys():
             self.gone[i] = now
             since = self.listed[i]
@@ -810,7 +803,7 @@ class ListHistory:
                     else f"listed for at least {duration(now - self.start)}")
             if not old[i].get("connected"):  # otherwise it is reported as LEFT
                 out.append(f"DISAPPEARED  {station_name(old[i])}  "
-                           f"{self.activity(old[i])}  ({note})")
+                           f"{self.activity(i, old[i])}  ({note})")
         return sorted(out)
 
 
@@ -829,31 +822,167 @@ def print_stations(found, points, vendors):
           flush=True)
 
 
-def station_changes(old, new, before, history, points, vendors):
+def station_changes(old, new, offline, history, points, vendors):
     """Messages for devices that joined, left or moved between two online lists.
 
-    before is the full previous list, for when a joining device was last active.
+    offline has the last records of devices while offline, for when they were last active.
     """
     out = []
-    joined = new.keys() - old.keys()
+    joined, left, moved = wifi_top.compare(old, new, points)
     macs = mac_addresses([new[i]["ipAddress"] for i in joined if new[i].get("ipAddress")]
                          ) if joined else {}
     for i in joined:
         s = new[i]
         mac = macs.get(s.get("ipAddress"), "")
         maker = vendor(mac, vendors)
-        earlier = history.activity(before[i]) if i in before else "was not in Google's list"
+        known = i in offline or i in history.online
+        earlier = history.activity(i, offline.get(i, {})) if known else "was not in Google's list"
         out.append(f"JOINED       {station_name(s)}  {s.get('ipAddress', '?')}  "
                    f"{station_link(s)}  {wifi_top.point_label(s, points)}  "
                    + (f"{mac}  " if mac else "") + (f"{maker}  " if maker else "")
                    + f"({earlier})")
-    for i in old.keys() - new.keys():
+    for i in left:
         out.append(f"LEFT         {station_name(old[i])}")
-    for i in old.keys() & new.keys():
+    for i in moved:
         a, b = (wifi_top.point_label(s, points) for s in (old[i], new[i]))
-        if a != b:
-            out.append(f"MOVED        {station_name(new[i])}  {a} -> {b}")
+        out.append(f"MOVED        {station_name(new[i])}  {a} -> {b}")
     return sorted(out)
+
+
+class EventLog:
+    """The file with the events that top and monitor see.
+
+    If several of them run at the same time, only one writes, so that nothing is in there
+    twice. When that one ends, the next event goes to another.
+    """
+
+    def __init__(self, path, warn):
+        self.path, self.warn = path, warn  # warn is called once, if writing fails
+        self.file = None  # open and locked while this is the one that writes
+        self.failed = False
+        self.attempt(self.acquire)  # to warn right away if it's not possible
+
+    def attempt(self, action):
+        try:
+            action()
+        except OSError as e:
+            if not self.failed:
+                self.warn(f"Can't write {self.path}, so changes are not logged there: {e}")
+            self.failed = True
+
+    def acquire(self):
+        """Try to become the one that writes: did that work?"""
+        if self.file:
+            try:
+                if os.path.samestat(os.fstat(self.file.fileno()), os.stat(self.path)):
+                    return True
+            except FileNotFoundError:
+                pass
+            self.close()  # the file was deleted or replaced
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        file = open(self.path, "a", encoding="utf-8", errors="replace")
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            file.close()
+            return False
+        except OSError:
+            file.close()
+            raise
+        self.file = file
+        return True
+
+    def write(self, line):
+        def append():
+            if self.acquire():
+                self.file.write(line + "\n")
+                self.file.flush()
+
+        self.attempt(append)
+
+    def close(self):
+        if self.file:
+            file, self.file = self.file, None
+            file.close()
+
+
+class Watcher:
+    """Follows the devices for top and monitor, and reports what changes.
+
+    Google's live figures tell which devices are online and where, but leave out the
+    offline ones. Those come from the whole list, which is larger and fetched less often.
+    fetch_list returns that list, found is the first one, and emit gets each message.
+    """
+
+    def __init__(self, fetch_list, found, points, vendors, emit, offline_entries=False):
+        self.fetch_list, self.found, self.points, self.vendors = fetch_list, found, points, vendors
+        self.emit, self.offline_entries = emit, offline_entries
+        self.online = wifi_top.online_stations({}, found, station_link)
+        self.offline = {i: s for i, s in found.items() if not s.get("connected")}
+        self.history = ListHistory(found)
+        self.returned, self.since, self.listed = 0, time.monotonic(), time.monotonic()
+        self.failing = set()  # what can't be read at the moment
+
+    def check(self, fetch_live):
+        """Process one response with live figures, and the whole list if it is time for that."""
+        if not self.attempt("online devices", lambda: self.update_online(
+                wifi_top.parse_live(fetch_live(), 0)[1])):
+            return
+        if time.monotonic() - self.listed >= LIST_SECONDS:
+            self.listed = time.monotonic()
+            self.attempt("device list", lambda: self.update_list(self.fetch_list()))
+        self.summarize()
+
+    def attempt(self, what, update):
+        """Emit the messages that update returns, or that it failed: did it work?"""
+        try:
+            messages = update()
+        except Exception as e:  # top can't show a traceback, and the next time may work
+            if what not in self.failing:
+                known = isinstance(e, (Failure, requests.RequestException))
+                self.emit(f"Can't read the {what}, will keep trying: "
+                          + (str(e) if known else f"internal error: {type(e).__name__}: {e}"))
+            self.failing.add(what)
+            return False
+        if what in self.failing:
+            self.emit(f"Can read the {what} again.")
+            self.failing.remove(what)
+        for msg in messages:
+            self.emit(msg)
+        return True
+
+    def update_online(self, stations):
+        """Messages for devices that were renamed, joined, left or moved."""
+        now = wifi_top.online_stations(self.online, stations, station_link)
+        # Renames first, as the other messages can have the new name.
+        messages = self.history.renames(stations)
+        messages += station_changes(self.online, now, self.offline, self.history, self.points,
+                                    self.vendors)
+        self.history.note_online(now)
+        self.online = now
+        return messages
+
+    def update_list(self, new):
+        """Messages for offline devices that were renamed, and for entries if asked for."""
+        # Only the live figures count for online devices, as this list can be newer or older.
+        messages = self.history.renames({i: s for i, s in new.items() if i not in self.online})
+        entries = self.history.update(self.found, new)  # always, to keep the history right
+        offline = {i: s for i, s in new.items() if not s.get("connected")}
+        # Offline entries that pop up in the list without any device joining
+        self.returned += len(offline.keys() - self.found.keys())
+        self.offline.update(offline)
+        self.found = new
+        return messages + (entries if self.offline_entries else [])
+
+    def summarize(self):
+        minutes = (time.monotonic() - self.since) / 60
+        if minutes < SUMMARY_MINUTES:
+            return
+        up = router_uptime()
+        self.emit(f"SUMMARY {len(self.online)} online, {len(self.found)} listed, "
+                  f"{self.returned / minutes:.1f} offline entries reappearing per minute, router up "
+                  + (f"{up / 3600:.1f}h" if up is not None else "unknown"))
+        self.returned, self.since = 0, time.monotonic()
 
 
 class UsageSource:
@@ -935,7 +1064,31 @@ def cmd_top(_):
     router = next((ap["id"] for ap in aps if is_main_router(ap)), None)
     source = UsageSource(cfg, token)
     vendors = load_vendors()  # before the display starts, because it can print
-    source.stations()  # learns the names of offline devices too, to tell namesakes apart
+    found = source.stations()  # has the names of offline devices too, to tell namesakes apart
+    problems = []  # shown at the end, as the display would hide them
+    events = EventLog(EVENT_LOG, problems.append)
+    watcher = Watcher(source.stations, found, points, vendors,
+                      lambda msg: events.write(stamped(msg)))
+    responses = queue.SimpleQueue()  # the display and the watcher share the live figures
+
+    def live():
+        try:
+            response = source.live()
+        except Exception as e:
+            responses.put(e)
+            raise
+        responses.put(response)
+        return response
+
+    def next_live():
+        response = responses.get()
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    def watch():  # on its own thread, as looking up MAC addresses takes seconds
+        while True:
+            watcher.check(next_live)
 
     def lookup(ips):
         return {ip: (mac, vendor(mac, vendors)) for ip, mac in mac_addresses(ips).items()}
@@ -948,8 +1101,9 @@ def cmd_top(_):
             return mesh_speed(group_id, target, router, source.call)
         return device_speed(target, source)
 
+    threading.Thread(target=watch, daemon=True).start()
     try:
-        wifi_top.run(source.live, source.history, points, station_name, station_link, (Failure,),
+        wifi_top.run(live, source.history, points, station_name, station_link, (Failure,),
                      router, lookup, source.speeds,
                      lambda point: restart_point(by_id[point], source.call),
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
@@ -958,6 +1112,9 @@ def cmd_top(_):
                      lambda i, name: rename_station(i, name, source))
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
+    finally:
+        for problem in problems:
+            print(problem, file=sys.stderr)
 
 
 def cmd_monitor(args):
@@ -965,56 +1122,30 @@ def cmd_monitor(args):
     token = access_token(cfg)
     group = saved_group(cfg, token)
     points = {ap["id"]: point_name(ap) for ap in group["accessPoints"]}
-    found = stations(cfg["group_id"], token)
+    source = UsageSource(cfg, token)
+    found = source.stations()
     vendors = load_vendors()
     print_stations(found, points, vendors)
     if args.once:
         return
-    print(f"\nWatching every {args.interval}s; summary every 10m. Ctrl-C to stop.", flush=True)
+    print(f"\nWatching every {args.interval}s; summary every {SUMMARY_MINUTES}m. "
+          f"Also logged to {EVENT_LOG}. Ctrl-C to stop.", flush=True)
+    events = EventLog(EVENT_LOG, lambda problem: print(problem, file=sys.stderr))
 
-    online = {i: s for i, s in found.items() if s.get("connected")}
-    history = ListHistory(found)
-    returned, since, failing = 0, time.monotonic(), False
+    def emit(msg):
+        line = stamped(msg)
+        print(line, flush=True)
+        events.write(line)
+
     try:
+        watcher = Watcher(source.stations, found, points, vendors, emit, args.all)
         while True:
             time.sleep(args.interval)
-            try:
-                if token is None:
-                    token = access_token(cfg)
-                new = stations(cfg["group_id"], token)
-            except (Failure, requests.RequestException) as e:
-                if not failing:
-                    log(f"Can't read the device list, will keep trying: {e}")
-                failing, token = True, None  # sign-ins expire after about an hour
-                continue
-            if failing:
-                log("Device list readable again.")
-                failing = False
-            now = {}
-            for i, s in new.items():
-                if not s.get("connected"):
-                    continue
-                # Mid-move, Google briefly lists a device at the main router with
-                # no band. Keep its old place until the new one is known.
-                now[i] = online[i] if i in online and station_link(s) == "?" else s
-            # Renames first, as the other messages can have the new name.
-            messages = history.renames(new)
-            messages += station_changes(online, now, found, history, points, vendors)
-            entries = history.update(found, new)  # always, to keep the history right
-            for msg in messages + (entries if args.all else []):
-                log(msg)
-            # Offline entries that pop up in the list without any device joining
-            returned += sum(not new[i].get("connected") for i in new.keys() - found.keys())
-            found, online = new, now
-            minutes = (time.monotonic() - since) / 60
-            if minutes >= 10:
-                up = router_uptime()
-                log(f"SUMMARY {len(online)} online, {len(found)} listed, "
-                    f"{returned / minutes:.1f} offline entries reappearing per minute, router up "
-                    + (f"{up / 3600:.1f}h" if up is not None else "unknown"))
-                returned, since = 0, time.monotonic()
+            watcher.check(source.live)
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        events.close()
 
 
 def positive(text):
@@ -1285,8 +1416,9 @@ def main():
     sub.choices["monitor"].add_argument("--all", action="store_true",
                                         help="also log offline entries appearing in and "
                                              "disappearing from Google's list")
-    sub.choices["monitor"].add_argument("--interval", type=positive, default=10,
-                                        help="seconds between checks (default 10)")
+    sub.choices["monitor"].add_argument("--interval", type=positive,
+                                        default=wifi_top.INTERVAL["live"],
+                                        help="seconds between checks (default %(default)s)")
     args = p.parse_args()
     if args.cmd == "rename" and args.reset == (args.new_name is not None):
         sub.choices["rename"].error("give either a new name or --reset")

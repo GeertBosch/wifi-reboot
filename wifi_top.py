@@ -415,6 +415,7 @@ class State:
         self.lock = threading.RLock()
         self.samples = deque(maxlen=MAX_SAMPLES)
         self.live_stations = {}
+        self.online = {}  # those to compare the next sample with, from online_stations
         self.joined, self.moved = {}, {}  # station id -> when, for recent changes
         self.left = {}  # station id -> (when, its last record while online), if recent
         self.quality, self.mesh = {}, {}  # ratings by station and by point id
@@ -471,23 +472,20 @@ class State:
         self.joined = {i: t for i, t in self.joined.items() if t > since}
         self.moved = {i: t for i, t in self.moved.items() if t > since}
         self.left = {i: found for i, found in self.left.items() if found[0] > since}
+        old, self.online = self.online, online_stations(self.online, stations, self.link)
         if not self.samples or self.samples[-1]["t"] <= since:
             return  # nothing to compare with, or too old to tell when things changed
-        old, new = ({i: s for i, s in group.items() if s.get("connected")}
-                    for group in (self.live_stations, stations))
-        for i in old.keys() - new.keys():
+        joined, left, moved = compare(old, self.online, self.points)
+        for i in left:
             self.left[i] = now, old[i]
             self.joined.pop(i, None)
             self.moved.pop(i, None)
-        for i, station in new.items():
-            before = old.get(i)
-            if not before:
-                self.joined[i] = now
-                before = self.left.pop(i, (0, None))[1]  # it may be back on another point
-            point = point_id(station)
-            was = point_id(before) if before else point
-            if point != was and (point in self.points or was in self.points):
-                self.moved[i] = now
+        for i in joined:
+            self.joined[i] = now
+            before = self.left.pop(i, None)
+            if before and compare({i: before[1]}, {i: self.online[i]}, self.points)[2]:
+                moved.add(i)  # it is back on another point
+        self.moved.update(dict.fromkeys(moved, now))
 
     def name_style(self, station, now):
         """The style for the name of a device, given its id: did it just join or leave?"""
@@ -1131,6 +1129,26 @@ def last_seen(station):
 def point_id(station):
     """The point a device is on; None if wired, as Google then always says the main router."""
     return None if station.get("connectionType") == "WIRED" else station.get("apId")
+
+
+def online_stations(old, stations, link):
+    """The online ones of {id: station}, to compare with an earlier result of this.
+
+    Mid-move, Google briefly lists a device at the main router with no band, for which
+    link returns "?". Such a device keeps its old record until the new place is known.
+    """
+    return {i: old[i] if i in old and link(s) == "?" else s
+            for i, s in stations.items() if s.get("connected")}
+
+
+def compare(old, new, points):
+    """The ids of the devices that (joined, left, moved) between two online_stations."""
+    moved = set()
+    for i in old.keys() & new.keys():
+        was, point = point_id(old[i]), point_id(new[i])
+        if was != point and (was in points or point in points):
+            moved.add(i)
+    return new.keys() - old.keys(), old.keys() - new.keys(), moved
 
 
 def point_label(station, points):

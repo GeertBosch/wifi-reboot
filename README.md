@@ -26,8 +26,8 @@ The first run creates `.venv` and installs the required packages, so it needs an
 | `./wifi-reboot check` | Test the sign-in, list the points and show router uptime; restarts nothing |
 | `./wifi-reboot ping` | Ping each point and show latency, packet loss, uptime and hardware (about 10 seconds) |
 | `./wifi-reboot speed` | Measure the speed of the internet connection and of the mesh (about 2 minutes); `--internet` or `--mesh` tests only that part, `--point "Living Room"` only that point |
-| `./wifi-reboot top` | Show internet usage per device, full screen: live and over the last hour, day or month |
-| `./wifi-reboot monitor` | List the devices online, then log changes until Ctrl-C; `--once` only lists, `--all` logs more |
+| `./wifi-reboot top` | Show internet usage per device, full screen: live and over the last hour, day or month. Logs the same changes as `monitor` |
+| `./wifi-reboot monitor` | List the devices online, then show and log changes until Ctrl-C; `--once` only lists, `--all` logs more |
 | `./wifi-reboot reboot` | Restart the whole network now, without asking for confirmation; `--point "Living Room"` restarts only that point |
 | `./wifi-reboot pause NAME` | Cut off a device's internet access until you unpause it |
 | `./wifi-reboot unpause NAME` | Give a paused device its internet access back |
@@ -114,6 +114,8 @@ For a minute after a change, `top` also colors:
 
 Only changes that `top` sees itself count, so nothing is colored when it starts, or after a gap of a minute or more in the data, such as when the Mac was asleep. The selected row has no colors.
 
+While it runs, `top` also [logs changes](#monitoring-devices), just as `monitor` does.
+
 The details of a device also show how long its point has been up, such as `Master Bedroom · 5m uptime`. A measured speed is yellow if the point has restarted since that test.
 
 | Key | What it does |
@@ -161,10 +163,14 @@ What Google's figures do and don't show:
 
 ## Monitoring devices
 
-`monitor` only reads. It checks every 10 seconds (`--interval` to change) and logs a summary every 10 minutes: devices online, how often offline entries reappear in Google's list, and router uptime. To keep a log and stop the Mac from idle sleeping:
+`monitor` only reads. It checks which devices are online, and on which point, every 5 seconds (`--interval` to change), from the same live data as `top`. Once a minute it also gets Google's whole list, which has the offline devices. It logs a summary every 10 minutes: devices online, how often offline entries reappear in Google's list (as seen once a minute), and router uptime.
+
+Everything it shows after the list of devices also goes to `~/Library/Logs/wifi-monitor.log`. `top` adds the same lines to that file while it runs. If several of them run at the same time, only one writes, so that events aren't logged twice; when it ends, another takes over. The lines that `--all` adds are only in the file if that `monitor` is the one writing. The file keeps growing; you can delete it at any time.
+
+To also stop the Mac from idle sleeping:
 
 ```sh
-caffeinate -i ./wifi-reboot monitor | tee -a ~/Library/Logs/wifi-monitor.log
+caffeinate -i ./wifi-reboot monitor
 ```
 
 | Event | Meaning |
@@ -173,7 +179,7 @@ caffeinate -i ./wifi-reboot monitor | tee -a ~/Library/Logs/wifi-monitor.log
 | `RENAMED` | A device got another name, here or in Google Home, even if it is offline. `(automatic name)` means that it now has the name Google gives it by itself |
 | `APPEARED`, `DISAPPEARED` | An offline entry was added to or dropped from Google's list; no device joined or left. Only shown with `--all` |
 
-"Last active" is when Google last saw the device online. For many old entries Google has no record. The log then uses the monitor's own: when it last saw the device online, or `never online in 2.0h of monitoring`. For `APPEARED` and `DISAPPEARED`, the part in brackets is what the monitor itself has observed since it started. Expect many of these lines if Google's list is full of old entries.
+"Last active" is when Google or the program itself last saw the device online, whichever is later. For many old entries Google has no record; if the program hasn't seen the device online either, the log says `never online in 2.0h of monitoring`. For `APPEARED` and `DISAPPEARED`, the part in brackets is what the program itself has observed since it started. Expect many of these lines if Google's list is full of old entries.
 
 Google does not reveal MAC addresses, so `monitor` pings the online devices to learn them. This needs the Mac to be on the same network. The vendor is the maker of the network hardware, which is often not the brand on the device. `(private address)` means the device made up its address, as Apple devices do, so the vendor can't be known.
 
@@ -192,6 +198,7 @@ The job points at this folder, so run `install` again if you move it.
 | `~/.config/wifi-reboot/config.json` | Account email, Google token and network ID |
 | `~/Library/LaunchAgents/local.wifi-reboot.plist` | The nightly job |
 | `~/Library/Logs/wifi-reboot.log` | Output from nightly runs |
+| `~/Library/Logs/wifi-monitor.log` | Changes seen by `top` and `monitor` |
 
 **Keep `config.json` private.** It holds a long-lived Google token in plain text, readable only by your user. `uninstall` does not delete it.
 
