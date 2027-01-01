@@ -26,6 +26,7 @@ SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to righ
 MAX_SAMPLES = 720
 SORT_SECONDS = 30
 MIN_WIDTH, MIN_HEIGHT = 40, 10
+INTERNET, FIRST_DEVICE = 2, 4  # lines of the screen, counted from 0
 BLOCKS = " ▁▂▃▄▅▆▇█"
 QUARTERS = (" ▗▐", "▖▄▟", "▌▙█")  # by the height of the left and the right half, 0 to 2
 BARS = {"live": 60, "1h": 60, "24h": 24, "30d": 30}  # bars that should fit in a chart
@@ -51,10 +52,13 @@ KEYS = ("↑↓ select  ←→ range  s sort  / find  n rename  p pause  r resta
 NOT_SELF = "Can't pause this Mac from here; use Google Home"
 NOTICE_SECONDS = 30  # how long the result of a restart, pause, rename or test stays on screen
 HELP = (
-    "↑ ↓ or k j       select      PgUp PgDn Home End",
+    "↑ ↓ or k j       select; or click. Home and End go to the top and bottom",
+    "Space ^F PgDn    a page down",
+    "Bksp ^B PgUp     a page up; Bksp is Backspace",
     "← →              change range: live, 1h, 24h, 30d",
     "s S              sort by the next or previous column, marked ▾ or ▴",
-    "/                filter by name, point or IP; Enter keeps, Esc clears",
+    "/                filter by name, point or IP, and select the first match; Enter keeps, "
+    "Esc clears",
     "n                rename the device, as in Google Home; Enter renames, Esc cancels, and "
     "an empty name brings back the automatic one",
     "p                pause or unpause the internet access of the device; asks first",
@@ -62,7 +66,7 @@ HELP = (
     "t                test the speed from its point to the selected device, and between the "
     "main router and that point; with Internet selected, test the internet connection and "
     "every point, which takes a few minutes and briefly uses the full connection",
-    "?                close this help",
+    "?                this help; any key that doesn't scroll closes it",
     "q or Ctrl-C      quit",
     "",
     "Sorting by rating puts the strongest connection first. Sorting by rate or total adds "
@@ -440,6 +444,8 @@ class State:
         self.typing = False
         self.help = False
         self.help_top = 0
+        self.help_page = 10
+        self.help_end = 0  # the last value for help_top; 0 if everything fits
         self.restart = None  # function that starts restarting a point, given its id
         self.pause = None  # function that starts (un)pausing: station id, True to pause
         self.rename = None  # function that starts renaming: station id, name ("" for automatic)
@@ -716,25 +722,36 @@ class State:
             self.selected = None
         return 0
 
-    def press(self, key):
-        """Apply a key; True means quit."""
+    def press(self, key, line=0):
+        """Apply a key, or a "click" on a line of the screen; True means quit."""
         with self.lock:
             if self.confirm:
                 self.press_confirm(key)
                 return False
             if self.help:
-                return self.press_help(key)
+                self.press_help(key)
+                return False
             if self.renaming:
                 self.press_renaming(key)
                 return False
             if self.typing and self.press_typing(key):
                 return False
-            moves = {"up": -1, "k": -1, "down": 1, "j": 1, "pgup": -self.page,
-                     "pgdn": self.page, "home": -10 ** 9, "end": 10 ** 9}
+            pages = {"pgup": -self.page, "backspace": -self.page,
+                     "pgdn": self.page, " ": self.page}
+            moves = {"up": -1, "k": -1, "wheelup": -1, "down": 1, "j": 1, "wheeldown": 1,
+                     **pages, "home": -10 ** 9, "end": 10 ** 9}
             if key in moves:
                 rows = self.rows()
                 n = max(0, min(len(rows), self.resolve(rows) + moves[key]))
                 self.selected = rows[n - 1]["id"] if n else None
+                # The list moves along, so that the selection stays on the same line.
+                self.scroll = max(0, min(len(rows) - self.page, self.scroll + pages.get(key, 0)))
+            elif key == "click":
+                rows, n = self.rows(), line - FIRST_DEVICE
+                if line == INTERNET:
+                    self.selected = None
+                elif 0 <= n < self.page and self.scroll + n < len(rows):
+                    self.selected = rows[self.scroll + n]["id"]
             elif key in ("left", "right"):
                 at = RANGES.index(self.range) + (1 if key == "right" else -1)
                 self.range = RANGES[max(0, min(len(RANGES) - 1, at))]
@@ -909,13 +926,15 @@ class State:
             self.tell(message)
 
     def press_help(self, key):
-        if key in ("?", "esc", "enter"):
+        """Keys that scroll the help, if it doesn't fit; every other key only closes it."""
+        moves = {"up": -1, "k": -1, "wheelup": -1, "down": 1, "j": 1, "wheeldown": 1,
+                 "pgup": -self.help_page, "backspace": -self.help_page,
+                 "pgdn": self.help_page, " ": self.help_page,
+                 "home": -self.help_end, "end": self.help_end}
+        if self.help_end and key in moves:
+            self.help_top = max(0, min(self.help_end, self.help_top + moves[key]))
+        elif key not in ("wheelup", "wheeldown"):
             self.help = False
-        elif key in ("up", "k"):
-            self.help_top = max(0, self.help_top - 1)
-        elif key in ("down", "j"):
-            self.help_top += 1
-        return key == "q"
 
     def press_typing(self, key):
         """Keys that edit the filter; False leaves the key to the list."""
@@ -929,7 +948,10 @@ class State:
             self.filter += key
         else:
             return False
-        self.resolve(self.rows())
+        rows = self.rows()
+        if rows and self.filter and key not in ("enter", "esc"):
+            self.selected = rows[0]["id"]
+        self.resolve(rows)
         return True
 
 
@@ -1390,14 +1412,15 @@ def last_line(state, width, now):
 def help_frame(state, width, height):
     lines = []
     for text in HELP:
-        indent = "  " if text.startswith("•") else " " * 17 if text[1:4] == "   " else ""
+        indent = "  " if text.startswith("•") else " " * 17 if text[15:17] == "  " else ""
         lines += textwrap.wrap(text, width - 4, subsequent_indent=indent,
                                drop_whitespace=True) or [""]
     body = height - 2
-    state.help_top = max(0, min(state.help_top, len(lines) - body))
+    state.help_page, state.help_end = body, max(0, len(lines) - body)
+    state.help_top = min(state.help_top, state.help_end)
     shown = lines[state.help_top:state.help_top + body]
     shown += [""] * (body - len(shown))
-    note = "↑↓ scroll  ? close" if len(lines) > body else "? close"
+    note = "↑↓ Space scroll  q close" if state.help_end else "any key closes"
     return [rule(width, "┌", "┐", "help"), *(boxed([(t, "")], width) for t in shown),
             rule(width, "└", "┘", note)]
 
@@ -1658,8 +1681,26 @@ def key_name(key):
                curses.KEY_RIGHT: "right", curses.KEY_PPAGE: "pgup", curses.KEY_NPAGE: "pgdn",
                curses.KEY_HOME: "home", curses.KEY_END: "end", curses.KEY_ENTER: "enter",
                curses.KEY_BACKSPACE: "backspace", "\n": "enter", "\r": "enter",
-               "\x1b": "esc", "\x7f": "backspace", "\b": "backspace"}
-    return special.get(key, key if isinstance(key, str) else "")
+               "\x1b": "esc", "\x7f": "backspace", "\b": "backspace",
+               "\x06": "pgdn", "\x02": "pgup", curses.KEY_RESIZE: ""}
+    return special.get(key, key if isinstance(key, str) else "other")
+
+
+# The ncurses of macOS has no name for button 5, and reports it as this.
+WHEEL_DOWN = getattr(curses, "BUTTON5_PRESSED", curses.REPORT_MOUSE_POSITION)
+
+
+def mouse_event():
+    """(key, line) for press(); the key is empty if nothing should happen."""
+    try:
+        _, _, line, _, buttons = curses.getmouse()
+    except curses.error:  # such as for releasing the button
+        return "", 0
+    for button, key in ((curses.BUTTON1_PRESSED, "click"), (curses.BUTTON4_PRESSED, "wheelup"),
+                        (WHEEL_DOWN, "wheeldown")):
+        if buttons & button:
+            return key, line
+    return "", 0
 
 
 def interact(screen, state):
@@ -1670,6 +1711,9 @@ def interact(screen, state):
         pass
     if hasattr(curses, "set_escdelay"):
         curses.set_escdelay(25)
+    # The wheel needs handling too: terminals only turn it into arrow keys without this.
+    curses.mousemask(curses.BUTTON1_PRESSED | curses.BUTTON4_PRESSED | WHEEL_DOWN)
+    curses.mouseinterval(0)  # report a press at once, rather than wait for a click
     screen.timeout(250)  # also how often new data and the clock appear
     while True:
         height, width = screen.getmaxyx()
@@ -1678,7 +1722,8 @@ def interact(screen, state):
             key = screen.get_wch()
         except curses.error:
             continue  # no key within the timeout
-        if state.press(key_name(key)):
+        name, line = mouse_event() if key == curses.KEY_MOUSE else (key_name(key), 0)
+        if name and state.press(name, line):
             return
 
 

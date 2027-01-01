@@ -120,16 +120,21 @@ The details of a device also show how long its point has been up, such as `Maste
 
 | Key | What it does |
 | --- | --- |
-| `↑` `↓` | Select a device or the internet connection |
+| `↑` `↓` or a mouse click | Select a device or the internet connection |
+| `Space` `^F` `PgDn` | Go a page down |
+| `Backspace` `^B` `PgUp` | Go a page up |
+| `Home` `End` | Go to the top or the bottom |
 | `←` `→` | Change the range: live, 1h, 24h or 30d |
 | `s` `S` | Sort by the next or previous column: name, point, rating, current rate or the range's total |
-| `/` | Filter by device name, point or IP address |
+| `/` | Filter by device name, point or IP address; the first match is selected as you type. `Enter` keeps the filter, `Esc` clears it |
 | `n` | Rename the selected device: edit the name, then `Enter` to rename or `Esc` to cancel; an empty name restores the automatic one |
 | `p` | Pause the selected device, or unpause it, after you confirm with `y` |
 | `r` | Restart the point the selected device is on, after you confirm with `y` |
 | `t` | Test the speed from its point to the selected device, and between the main router and that point; with Internet selected, test the internet connection and every point |
-| `?` | Help |
+| `?` | Help; any key that doesn't scroll closes it |
 | `q` | Quit |
+
+As `top` uses the mouse, selecting text takes an extra key in most terminals: hold `Fn` in Terminal, `Option` in iTerm2, or `Shift` in most others.
 
 In a window of at least 76 columns and 16 lines, the details are next to the histograms:
 

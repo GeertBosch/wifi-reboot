@@ -235,6 +235,97 @@ class Devices(unittest.TestCase):
         top.frame(state, 100, 30, BASE)
         self.assertEqual((state.selected, state.scroll), (None, 0))
 
+    def test_pages_move_the_list_along(self):
+        state = full_state(40)
+        top.frame(state, 100, 30, BASE)
+        state.press("down")
+        for forward, back in ((" ", "backspace"), ("pgdn", "pgup")):
+            state.press(forward)
+            top.frame(state, 100, 30, BASE)
+            self.assertEqual(state.scroll, state.page)
+            self.assertEqual(state.selected, names(state)[state.page])
+            state.press(back)
+            top.frame(state, 100, 30, BASE)
+            self.assertEqual((state.selected, state.scroll), (names(state)[0], 0))
+        for _ in range(20):
+            state.press(" ")
+        self.assertEqual(state.selected, names(state)[-1])
+        self.assertEqual(state.scroll, len(names(state)) - state.page)
+        for _ in range(20):
+            state.press("backspace")
+        self.assertEqual((state.selected, state.scroll), (None, 0))
+
+    def test_click(self):
+        state = full_state(40)
+        top.frame(state, 100, 30, BASE)
+        state.press("down")
+        state.press(" ")
+        lines = text(top.frame(state, 100, 30, BASE)).split("\n")
+        for n in (3, 0, state.page - 1):
+            row = state.rows()[state.scroll + n]
+            line = top.FIRST_DEVICE + n
+            self.assertIn(row["name"][:5], lines[line])
+            state.press("click", line)
+            self.assertEqual(state.selected, row["id"])
+            self.assertIn("▶", text(top.frame(state, 100, 30, BASE)).split("\n")[line])
+        for line in (0, 1, 3, top.FIRST_DEVICE + state.page, 29):  # not on a row
+            state.press("click", line)
+            self.assertEqual(state.selected, row["id"])
+        self.assertIn("Internet", lines[top.INTERNET])
+        state.press("click", top.INTERNET)
+        self.assertIsNone(state.selected)
+        state.filter = "d01"
+        top.frame(state, 100, 30, BASE)
+        state.press("click", top.FIRST_DEVICE + 1)  # below the only match
+        self.assertIsNone(state.selected)
+
+    def test_any_key_closes_the_help(self):
+        for key in ("q", "?", "esc", "enter", "x", "s", "left", "click", "other"):
+            for height in (20, 200):
+                self.state.press("?")
+                top.frame(self.state, 100, height, BASE)
+                before = self.state.sort, self.state.range, self.state.selected
+                self.assertFalse(self.state.press(key))
+                self.assertFalse(self.state.help)
+                self.assertEqual((self.state.sort, self.state.range, self.state.selected), before)
+
+    def test_scrolling_the_help(self):
+        self.state.press("?")
+        first = top.frame(self.state, 100, 20, BASE)
+        for forward, back in (("down", "up"), ("wheeldown", "wheelup"), (" ", "backspace"),
+                              ("pgdn", "pgup"), ("end", "home")):
+            self.state.press(forward)
+            self.assertNotEqual(top.frame(self.state, 100, 20, BASE), first)
+            self.state.press(back)
+            self.assertEqual(top.frame(self.state, 100, 20, BASE), first)
+        self.assertTrue(self.state.help)
+        top.frame(self.state, 100, 200, BASE)  # everything fits
+        self.state.press("wheeldown")
+        self.assertTrue(self.state.help)
+        self.state.press(" ")
+        self.assertFalse(self.state.help)
+
+    def test_typing_a_filter_selects_the_first_match(self):
+        self.state.press("/")
+        self.assertIsNone(self.state.selected)
+        for key in "toaster":
+            self.state.press(key)
+            self.assertEqual(self.state.selected, names(self.state)[0])
+        self.state.press("down")
+        second = self.state.selected
+        self.assertEqual(second, names(self.state)[1])
+        self.state.press("enter")
+        self.assertEqual(self.state.selected, second)
+        self.state.press("/")
+        for key in "zz":
+            self.state.press(key)
+        self.assertIsNone(self.state.selected)
+        for _ in "zz":
+            self.state.press("backspace")
+        self.assertEqual(self.state.selected, names(self.state)[0])
+        self.state.press("esc")  # the whole list is back, with the match still selected
+        self.assertEqual(self.state.selected, names(self.state)[0])
+
     def test_filter(self):
         for key in "/GREEN":
             self.state.press(key)
@@ -1265,6 +1356,8 @@ class InATerminal(unittest.TestCase):
         self.assertEqual(terminal.finish(), 0, terminal.screen_text()[-2000:])
         output = terminal.screen_text()
         self.assertIn("RESTORED", output)
+        self.assertGreater(terminal.output.rfind(b"\x1b[?1000l"),
+                           terminal.output.rfind(b"\x1b[?1000h"))  # the mouse is released
         self.assertNotIn("Traceback", output)
         self.assertNotIn("Exception", output)
 
@@ -1301,9 +1394,15 @@ class InATerminal(unittest.TestCase):
         t.send(b"\x1bOC")
         t.expect("surprise")  # the unexpected exception reaches the header
         t.send(b"?")
-        t.expect("Datanotes")
-        t.send(b"\x1b")
+        t.expect("Instead")
+        t.send(b"q")
         t.expect("Devices")
+        for keys, wanted in ((b"\x1b[M !%\x1b[M#!%", "uptime"),  # press and release
+                             (b"\x1b[M !#\x1b[M#!#", "untested"),
+                             (b"\x1b[Ma!!", "uptime"), (b"\x1b[M`!!", "untested"),  # the wheel
+                             (b"\x06", "uptime"), (b"\x02", "untested")):
+            t.send(keys)
+            t.expect(wanted)
         t.send(b"s\x1bOD\x1bOD\x1bOD")
         t.expect("every5s")
         t.resize(30, 8)
