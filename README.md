@@ -147,7 +147,7 @@ With Internet selected, `t` runs the same tests as `./wifi-reboot speed`, one at
 
 The device test is the one in Google Home, and `top` shows results from there too. The point sends the device about a second of traffic at full speed, tens of megabytes on a fast connection, over Wi-Fi only: it doesn't use the internet connection. It measures only the download direction, and nothing has to run on the device. Being so short, it varies: one Mac got from 470 to 670 Mbps in a few minutes. Test a few times, and look for large differences, such as a device that gets 1 Mbps.
 
-Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network.
+Google does not reveal MAC addresses, so `top` pings the online devices to learn them, as [`monitor`](#monitoring-devices) does. The Mac must be on the same network. If many devices show `not found`, macOS may be [blocking your terminal](#troubleshooting).
 
 Where the histograms are too narrow for one bar per column, they fit two, with coarser heights. A window of at least 114 columns avoids that.
 
@@ -214,6 +214,7 @@ The job points at this folder, so run `install` again if you move it.
 - **"Google rejected the saved sign-in"**: run `setup` again.
 - **"This account sees no Wifi network"**: check that the account is an Admin of the home in Google Home.
 - **Router uptime "not readable"**: the script expects the main router at `192.168.86.1`, the Google Wifi default. Restarts still work without it; the script then watches for the internet connection to drop instead.
+- **MAC addresses are missing for many online devices**: macOS may be keeping your terminal app, such as iTerm2, from reaching local devices. Apple's Terminal doesn't need permission. Allow the app in System Settings → Privacy & Security → Local Network, then quit and reopen it. Without permission, only devices that the Mac already knows from other traffic have a MAC address. A single missing one is usually a device that is asleep, such as a watch.
 - **`ping` says the Mac is not on the same network**: connect to the main network, not the guest network, and turn off any VPN.
 - **`ping` reports no replies**: check that the point has power.
 - **`speed` reports an aborted test**: for a point, check that it is online with `ping`, then try again.
