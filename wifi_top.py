@@ -44,8 +44,9 @@ LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
 WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
 RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> style, worst first
-# The most pings lost, and below how many ms of extra delay
-INTERNET_RATINGS = (("Great", 1, 30), ("OK", 2, 100), ("Weak", math.inf, math.inf))
+INTERNET_RATINGS = (("Great", 70), ("OK", 30), ("Weak", 1))  # the lowest score for each
+DELAY_SCORES = ((10, 100), (30, 70), (100, 30), (500, 1))  # (ms of extra delay, score)
+LOSS_SCORES = ((0, 100), (1, 80), (2, 50), (3, 29), (12, 1))  # (pings lost of about 24, score)
 PING_SECONDS = 120  # how long a ping counts for the rating of the internet connection
 ROUTER_SLOW = 50  # ms; if the router itself takes this long, pings say little about the internet
 BUSY = 20e6  # bits per second that count as busy if the speed of the connection isn't known
@@ -106,9 +107,9 @@ HELP = (
     "• Ratings of devices are Google's own. On a point other than the main router they seem to be "
     "capped by a value that is the same for all points, whatever their speed.",
     "• The rating of the internet connection is this program's own. It is from pings in the last "
-    "2 minutes, with the time they take, or the share of pings lost if that is what lowers it. "
-    "Great is under 30 ms more than pings to the router take and at most 1 ping lost, OK under "
-    "100 ms more and at most 2. There is no rating if this Mac is elsewhere, uses a VPN or has "
+    "2 minutes, with a score from 1 to 100. Great is 70 or more: pings take at most 30 ms longer "
+    "than those to the router, and at most 1 is lost. OK is 30 or more: at most 100 ms longer "
+    "and 2 lost. There is no rating if this Mac is elsewhere, uses a VPN or has "
     "a poor connection to the router.",
     "• Away from home, whether the internet connection and the points are down is what Google "
     "says.",
@@ -372,18 +373,23 @@ def parse_status(response):
              if r.get("apId")})
 
 
-def internet_rating(ms, extra, lost, rounds):
-    """(text, style) for our own rating of the internet connection, by its pings.
+def score(value, scale):
+    """The score for a value, on straight lines between the (value, score) pairs of a scale."""
+    for (low, above), (high, below) in zip(scale, scale[1:]):
+        if value <= high:
+            return above + (below - above) * max(0, value - low) / (high - low)
+    return scale[-1][1]
 
-    ms is how long they take, and extra how much longer than those to the router. The text has
-    ms, as extra is a difference of two varying times, which can be near zero or negative. It
-    has the share of pings lost instead if that is what lowers the rating.
+
+def internet_rating(extra, lost):
+    """(text, style) for our own rating of the internet connection, with a score from 1 to 100.
+
+    extra is how many ms longer pings to the internet take than those to the router, and lost
+    how many got no reply. The worst of the two counts.
     """
-    by_loss = next(n for n, (_, most, _) in enumerate(INTERNET_RATINGS) if lost <= most)
-    by_delay = next(n for n, (_, _, below) in enumerate(INTERNET_RATINGS) if extra < below)
-    word = INTERNET_RATINGS[max(by_loss, by_delay)][0]
-    value = f"{100 * lost / rounds:.0f}%" if by_loss > by_delay else f"{ms:.0f}ms"
-    return f"{word} {value}", RATINGS[word.upper()]
+    points = round(min(score(extra, DELAY_SCORES), score(lost, LOSS_SCORES)))
+    word = next(word for word, least in INTERNET_RATINGS if points >= least)
+    return f"{word} {points}", RATINGS[word.upper()]
 
 
 def timestamp(text):
@@ -629,7 +635,7 @@ class State:
         ms = median(p[2] for p in replies)
         extra = ms - median(p[1] for p in replies)
         lost = len(fair) - len(replies)
-        rated = internet_rating(ms, extra, lost, len(fair))
+        rated = internet_rating(extra, lost)
         text = f"{ms:.0f} ms · {100 * lost / len(fair):.0f}% loss"
         if rated[1] != "great" and self.busy_line(now):
             text += " · while busy"

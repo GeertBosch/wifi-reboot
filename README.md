@@ -92,13 +92,15 @@ In a window of at least 90 columns, the list also shows a rating for each device
 
 The rating of the internet connection is not Google's. It shows how the connection works now, not how fast it is: every 5 seconds, `top` sends one ping to the main router and to two public servers, 1.1.1.1 (Cloudflare) and 8.8.8.8 (Google), and it rates the last 2 minutes. That is about 24 rounds. A reply from either server counts.
 
-| Rating | Extra delay | Pings lost |
-| --- | --- | --- |
-| `Great` | under 30 ms | at most 1 |
-| `OK` | under 100 ms | at most 2 |
-| `Weak` | anything else | anything else |
+| Rating | Score | Extra delay | Pings lost |
+| --- | --- | --- | --- |
+| `Great` | 70 to 100 | at most 30 ms | at most 1 |
+| `OK` | 30 to 69 | at most 100 ms | at most 2 |
+| `Weak` | 1 to 29 | more | more |
 
-The number is how long the pings to the servers take, including the Mac's own Wi-Fi, such as `Great 10ms`, or the share of pings lost if that is what lowers the rating, such as `Weak 13%`. The extra delay, which decides the rating, is how much longer they take than pings to the router, so slow Wi-Fi doesn't lower it. Both times are medians, so short spikes don't count. Instead of `online`, the connection shows `down` in red if the router answered three pings in a row while the servers didn't, and Google couldn't be reached either.
+The number is a score from 1 to 100, such as `Great 100`. Delay and loss each give a score, and the lowest counts. An extra delay of up to 10 ms without loss scores 100; 500 ms, or half the pings lost, scores 1. The extra delay is how much longer pings to the servers take than pings to the router, so slow Wi-Fi doesn't lower the rating. Both times are medians, so short spikes don't count.
+
+Instead of `online`, the connection shows `down` in red if the router answered three pings in a row while the servers didn't, and Google couldn't be reached either.
 
 There is no rating if the pings can't tell:
 

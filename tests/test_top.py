@@ -774,12 +774,19 @@ class Drawing(unittest.TestCase):
         self.assertNotIn("↓9400", text(top.frame(state, 100, 34, BASE)))
 
     def test_internet_rating(self):
-        for extra, lost, wanted in ((6, 0, ("Great 10ms", "great")), (29, 1, ("Great 33ms", "great")),
-                                    (-3, 0, ("Great 1ms", "great")),
-                                    (30, 0, ("OK 34ms", "ok")), (6, 2, ("OK 10%", "ok")),
-                                    (99, 2, ("OK 103ms", "ok")), (100, 0, ("Weak 104ms", "weak")),
-                                    (50, 3, ("Weak 15%", "weak")), (300, 9, ("Weak 304ms", "weak"))):
-            self.assertEqual(top.internet_rating(extra + 4, extra, lost, 20), wanted)
+        for extra, lost, wanted in ((-3, 0, "Great 100"), (10, 0, "Great 100"), (20, 0, "Great 85"),
+                                    (30, 0, "Great 70"), (31, 0, "OK 69"), (100, 0, "OK 30"),
+                                    (110, 0, "Weak 29"), (500, 0, "Weak 1"), (9999, 24, "Weak 1"),
+                                    (6, 1, "Great 80"), (6, 2, "OK 50"), (6, 3, "Weak 29"),
+                                    (6, 12, "Weak 1"), (6, 24, "Weak 1"), (65, 1, "OK 50"),
+                                    (300, 2, "Weak 16")):
+            self.assertEqual(top.internet_rating(extra, lost),
+                             (wanted, top.RATINGS[wanted.split()[0].upper()]))
+        before = 100
+        for extra in range(-50, 2000):  # it never leaves the range, or rises with the delay
+            now = int(top.internet_rating(extra, 0)[0].split()[1])
+            self.assertTrue(1 <= now <= before, extra)
+            before = now
 
     def test_list_shows_the_weakest_connection(self):
         def rated(word, score):
@@ -1121,19 +1128,19 @@ class InternetCondition(unittest.TestCase):
         self.ping((4, 10), (4, 10))
         self.check(None, "", "measuring…")
         self.ping((4, 10), (4, 300), (5, 10), (4, 10))  # a spike doesn't matter
-        self.check(True, "Great 10ms", "10 ms · 0% loss")
-        self.assertRegex(text([self.row()]), "Internet +online +Great 10ms ")
+        self.check(True, "Great 100", "10 ms · 0% loss")
+        self.assertRegex(text([self.row()]), "Internet +online +Great 100 ")
         self.ping(*[(18, 15)] * 24)  # Wi-Fi varies more than the internet adds
-        self.check(True, "Great 15ms", "15 ms · 0% loss")
+        self.check(True, "Great 100", "15 ms · 0% loss")
         self.assertEqual(len(self.state.pings), 24)
         self.check(None, "", "…", BASE + top.PING_SECONDS)  # such as after sleep
 
     def test_loss_counts_only_if_the_router_answers(self):
         good, lost, unfair = (4, 10), (4, None), (None, None)
         self.ping(*[good] * 20, lost, lost, lost, good)
-        self.check(True, "Weak 12%", "10 ms · 12% loss")
+        self.check(True, "Weak 29", "10 ms · 12% loss")
         self.ping(*[good] * 18, *[unfair] * 6)
-        self.check(True, "Great 10ms", "10 ms · 0% loss")
+        self.check(True, "Great 100", "10 ms · 0% loss")
         self.ping(*[good] * 17, *[unfair] * 7)
         self.check(None, "", "Mac's link is poor")
         for result in (unfair, (80, 90)):
@@ -1158,11 +1165,11 @@ class InternetCondition(unittest.TestCase):
     def test_while_busy(self):
         self.state.add_live(live(net=(18_000_000, 0)), BASE)
         self.ping(*[(4, 200)] * 5)
-        self.check(True, "Weak 200ms", "200 ms · 0% loss")
+        self.check(True, "Weak 23", "200 ms · 0% loss")
         self.state.speed_test = (30e6, 5e6, BASE)
-        self.check(True, "Weak 200ms", "200 ms · 0% loss · while busy")
+        self.check(True, "Weak 23", "200 ms · 0% loss · while busy")
         self.state.speed_test = (100e6, 5e6, BASE)
-        self.check(True, "Weak 200ms", "200 ms · 0% loss")
+        self.check(True, "Weak 23", "200 ms · 0% loss")
         for width in range(top.PANEL_MIN, top.PANEL_MAX + 1):
             self.assertLessEqual(len(text(top.details(self.state, width, 11, BASE)[:1])), width)
 
