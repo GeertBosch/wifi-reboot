@@ -14,6 +14,7 @@ import time
 import unicodedata
 from collections import deque
 from datetime import datetime, timezone
+from statistics import median
 
 RANGES = ("live", "1h", "24h", "30d")
 BUCKET = {"1h": 60, "24h": 3600, "30d": 86400}  # seconds
@@ -21,7 +22,8 @@ SPAN = {"1h": 3600, "24h": 86400, "30d": 30 * 86400}
 PER = {"1h": "minute", "24h": "hour", "30d": "day"}
 PER_SECONDS = {"1h": 60, "24h": 3600, "30d": 86400}
 INTERVAL = {"live": 5, "1h": 60, "24h": 600, "30d": 600,  # seconds between fetches
-            "speeds": 60, "speed test": 60, "device speeds": 60, "points": 5}
+            "speeds": 60, "speed test": 60, "device speeds": 60, "points": 5,
+            "pings": 5, "status": 15}
 SORTS = ("name", "point", "rating", "now", "range")  # the columns, left to right
 MAX_SAMPLES = 720
 SORT_SECONDS = 30
@@ -42,7 +44,11 @@ LOOKUP_RETRY = 600  # seconds before pinging a device without a known MAC again
 WIFI = {"CAP_LEGACY": "Wi-Fi 1–3", "CAP_HT": "Wi-Fi 4", "CAP_VHT": "Wi-Fi 5",
         "CAP_HE": "Wi-Fi 6", "CAP_EHT": "Wi-Fi 7"}
 RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> style, worst first
-INTERNET_RATINGS = (("Great", 300e6, 30e6), ("OK", 30e6, 3e6), ("Weak", 0, 0))  # least down, up
+# The most pings lost, and below how many ms of extra delay
+INTERNET_RATINGS = (("Great", 1, 30), ("OK", 2, 100), ("Weak", math.inf, math.inf))
+PING_SECONDS = 120  # how long a ping counts for the rating of the internet connection
+ROUTER_SLOW = 50  # ms; if the router itself takes this long, pings say little about the internet
+BUSY = 20e6  # bits per second that count as busy if the speed of the connection isn't known
 KEYS = ("↑↓ select  ←→ range  s sort  / find  n rename  p pause  r restart  ? help  q quit",
         "↑↓ ←→  s sort  / find  n rename  p pause  r restart  ? help  q quit",
         "↑↓ select  ←→ range  s sort  / find  p pause  r restart  ? help  q quit",
@@ -99,8 +105,13 @@ HELP = (
     "• Live starts empty: it holds what was seen since the program started.",
     "• Ratings of devices are Google's own. On a point other than the main router they seem to be "
     "capped by a value that is the same for all points, whatever their speed.",
-    "• The rating of the internet connection is this program's own, with the download speed "
-    "in Mbps. Great is at least 300 down and 30 up, OK at least 30 down and 3 up.",
+    "• The rating of the internet connection is this program's own. It is from pings in the last "
+    "2 minutes, with the delay that the internet adds to that of the router, or the share of "
+    "pings lost if that is what lowers it. Great is under 30 ms and at most 1 ping lost, OK "
+    "under 100 ms and at most 2. There is no rating if this Mac is elsewhere, uses a VPN or has "
+    "a poor connection to the router.",
+    "• Away from home, whether the internet connection and the points are down is what Google "
+    "says.",
     "• The speed to the device is from its last test, here or in Google Home. It "
     "is the download speed over Wi-Fi alone, in a test of about a second, so it varies.",
     "• The speed to the router is from the last 'wifi-reboot speed --mesh'.",
@@ -347,14 +358,30 @@ def parse_speed_test(response):
                 if (t := timestamp(r.get("timestamp")))), key=lambda r: r[2], default=None)
 
 
-def internet_rating(result):
-    """(text, style) for our own rating of a speed test, with the download speed in Mbps."""
-    down, up, _ = result or (0, 0, 0)
-    if not down or not up:  # no test, or an aborted one
-        return "", ""
-    word = next(w for w, least_down, least_up in INTERNET_RATINGS
-                if down >= least_down and up >= least_up)
-    return f"{word} {down / 1e6:.0f}", RATINGS[word.upper()]
+def is_up(state):
+    """Google's word for a state, such as WAN_ONLINE, as True or False; None if unclear."""
+    return {"ONLINE": True, "OFFLINE": False}.get(str(state or "").rpartition("_")[2])
+
+
+def parse_status(response):
+    """(is the internet connection up?, {point id: is it up?}) according to Google."""
+    if not isinstance(response, dict):
+        raise ValueError("unexpected response")
+    return (is_up(response.get("wanConnectionStatus")),
+            {r["apId"]: is_up(r.get("apState")) for r in dicts(response.get("apStatuses"))
+             if r.get("apId")})
+
+
+def internet_rating(delay, lost, rounds):
+    """(text, style) for our own rating of the internet connection, by its pings.
+
+    The text has the delay in ms, or the share of pings lost if that is what lowers it.
+    """
+    by_loss = next(n for n, (_, most, _) in enumerate(INTERNET_RATINGS) if lost <= most)
+    by_delay = next(n for n, (_, _, below) in enumerate(INTERNET_RATINGS) if delay < below)
+    word = INTERNET_RATINGS[max(by_loss, by_delay)][0]
+    value = f"{100 * lost / rounds:.0f}%" if by_loss > by_delay else f"{delay:.0f}ms"
+    return f"{word} {value}", RATINGS[word.upper()]
 
 
 def timestamp(text):
@@ -430,6 +457,8 @@ class State:
         self.speeds = None  # mesh speed tests by point id, once loaded
         self.device_speeds = {}  # speed tests by station id
         self.speed_test = None  # the last internet speed test, if there is any
+        self.pings = deque()  # (when, ms to the router, ms to the internet); None if no reply
+        self.wan_up, self.points_up = None, {}  # what Google says: True, False or None
         self.wired = {}  # point id -> is something plugged into it? Only those known
         self.booted = {}  # point id -> when it started, for those that ever answered
         self.missed = {}  # point id -> how many checks in a row it didn't answer
@@ -538,6 +567,71 @@ class State:
             self.updated["speed test"] = now
             self.errors.pop("speed test", None)
 
+    def add_ping(self, result, now):
+        """Store one round of pings: (ms to the router, ms to the internet), None for no reply.
+
+        It is None instead if this Mac doesn't reach the internet through the router.
+        """
+        with self.lock:
+            if result is None:
+                self.pings.clear()
+            else:
+                self.pings.append((now, *result))
+            while self.pings and self.pings[0][0] <= now - PING_SECONDS:
+                self.pings.popleft()
+            self.updated["pings"] = now
+            self.errors.pop("pings", None)
+
+    def set_status(self, response, now):
+        wan_up, points_up = parse_status(response)
+        with self.lock:
+            self.wan_up, self.points_up = wan_up, points_up
+            self.updated["status"] = now
+            self.errors.pop("status", None)
+
+    def google_says(self, up, now):
+        """What Google said about a connection, unless that is too old to rely on."""
+        return up if now - self.updated.get("status", -math.inf) < 60 else None
+
+    def busy_line(self, now):
+        """Did traffic use much of the internet connection while it was pinged?"""
+        nets = [s["net"] for s in self.samples if s["t"] > now - PING_SECONDS]
+        limits = [speed / 2 or BUSY for speed in (self.speed_test or (0, 0))[:2]]
+        return bool(nets) and any(sum(net[n] for net in nets) / len(nets) >= limit
+                                  for n, limit in enumerate(limits))
+
+    def internet(self, now):
+        """(is it up?, (text, style) of its rating, description) for the internet connection.
+
+        Whether it is up is None if not known.
+        """
+        pings = [p for p in self.pings if p[0] > now - PING_SECONDS]
+        if not pings:  # this Mac is elsewhere, so there is only what Google says
+            up = self.google_says(self.wan_up, now)
+            says = {True: "online, per Google", False: "down, per Google"}
+            return up, ("", ""), says.get(up, "…")
+        # Without a reply from the router, a lost ping says nothing about the internet.
+        fair = [p for p in pings if p[1] is not None]
+        recent = pings[-MISSES:]
+        google = self.updated.get("live", -math.inf)  # proof that the internet works
+        if (len(recent) == MISSES and google < recent[0][0]
+                and all(p[1] is not None and p[2] is None for p in recent)):
+            return False, ("", ""), "down · no replies"
+        if len(pings) < MISSES:
+            return None, ("", ""), "measuring…"
+        if len(fair) < 0.75 * len(pings) or median(p[1] for p in fair) >= ROUTER_SLOW:
+            return None, ("", ""), "Mac's link is poor"
+        replies = [p for p in fair if p[2] is not None]
+        if not replies:  # but Google can be reached, so something blocks them
+            return None, ("", ""), "no ping replies"
+        delay = max(0, median(p[2] for p in replies) - median(p[1] for p in replies))
+        lost = len(fair) - len(replies)
+        rated = internet_rating(delay, lost, len(fair))
+        text = f"{delay:.0f} ms · {100 * lost / len(fair):.0f}% loss"
+        if rated[1] != "great" and self.busy_line(now):
+            text += " · while busy"
+        return True, rated, text
+
     def set_points(self, found, now):
         """Store a check of the points: {id: (uptime, is something plugged in?)}.
 
@@ -557,7 +651,9 @@ class State:
     def point_status(self, point, now):
         """(text, style): how long a point has been up, or that it is down; "" if not known."""
         if point not in self.missed or min(self.missed.values()) >= MISSES:
-            return "", ""  # if none of them answers, this Mac is probably elsewhere
+            # If none of them answers, this Mac is probably elsewhere. Google may know.
+            down = self.google_says(self.points_up.get(point), now) is False
+            return ("down", "weak") if down else ("", "")
         if self.missed[point] >= MISSES:
             return "down", "weak"
         if point not in self.booted:
@@ -1256,8 +1352,15 @@ def device_details(state, station, online, width, now):
 
 
 def internet_details(state, width, now):
+    """A line with the condition of the internet connection now."""
+    up, (_, style), description = state.internet(now)
+    return [(f"{'internet':<10}", "dim"),
+            (pad(description, width - 10).rstrip(), "weak" if up is False else style)]
+
+
+def speed_details(state, width, now):
     """A line with the result of the last internet speed test."""
-    name = (f"{'internet':<10}", "dim")
+    name = (f"{'speed':<10}", "dim")
     if state.speed_test is None:
         return [name, ("untested" if "speed test" in state.updated else "…", "")]
     down, up, t = state.speed_test
@@ -1302,8 +1405,8 @@ def point_details(state, width, height, now):
 def details(state, width, height, now):
     """What the panel shows for the selection: exactly height lines."""
     if state.selected is None:
-        lines = [internet_details(state, width, now),
-                 *point_details(state, width, height - 1, now)]
+        lines = [internet_details(state, width, now), speed_details(state, width, now),
+                 *point_details(state, width, height - 2, now)]
     else:
         station, online = state.stations().get(state.selected, (None, False))
         lines = device_details(state, station, online, width, now) if station else []
@@ -1486,9 +1589,10 @@ def main_frame(state, width, height, now):
         cells += ["", ""]
     else:
         cells += [amount(n) for n in total(history["wan"])] if history else ["…", "…"]
-    up = "online" if net and "live" not in state.errors else ""
-    internet = table_row(c, "▶ " if at == 0 else "  ", ("Internet", ""), (up, ""),
-                         internet_rating(state.speed_test), cells,
+    is_up, rated, _ = state.internet(now)
+    status = (("down", "weak") if is_up is False
+              else ("online" if is_up or net and "live" not in state.errors else "", ""))
+    internet = table_row(c, "▶ " if at == 0 else "  ", ("Internet", ""), status, rated, cells,
                          "sel" if at == 0 else "")
 
     first = state.scroll
@@ -1560,6 +1664,10 @@ def worker(state, rng, fetch, errors, stop):
                 state.set_device_speeds(fetch(), time.time())
             elif rng == "speed test":
                 state.set_speed_test(fetch(), time.time())
+            elif rng == "pings":
+                state.add_ping(fetch(), time.time())
+            elif rng == "status":
+                state.set_status(fetch(), time.time())
             elif rng == "points":
                 state.set_points(fetch(), time.time())
             else:
@@ -1759,7 +1867,7 @@ def avoid_repeat():
 def run(fetch_live, fetch_history, points, name, link, errors, router=None, lookup=None,
         fetch_speeds=None, restart=None, pause=None, is_self=None, check_points=None,
         fetch_speed_test=None, measure=None, fetch_device_speeds=None, network="",
-        rename=None):
+        rename=None, ping=None, fetch_status=None):
     """Show the display until q or Ctrl-C. Fetches happen on background threads.
 
     lookup turns a list of IPs into {IP: (MAC, vendor)}. restart restarts the point with
@@ -1774,6 +1882,9 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
     fetch_speed_test, which it needs. network is the name to show for the Wi-Fi network.
     rename gives the device with the given id a name, or its automatic one if that is empty,
     and returns a message and the name it has now.
+    ping returns the times in ms to the main router and to the internet, None for no reply, or
+    just None if this computer doesn't reach the internet through that router. fetch_status
+    returns what Google says about the internet connection and the points.
     """
     try:
         locale.setlocale(locale.LC_ALL, "")
@@ -1802,6 +1913,10 @@ def run(fetch_live, fetch_history, points, name, link, errors, router=None, look
         fetches["device speeds"] = fetch_device_speeds
     if fetch_speed_test:
         fetches["speed test"] = fetch_speed_test
+    if ping:
+        fetches["pings"] = ping
+    if fetch_status:
+        fetches["status"] = fetch_status
     if check_points:
         fetches["points"] = check_points
     if measure:

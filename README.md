@@ -90,13 +90,21 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Wired devices have no rating and show `wired`.
 
-The rating of the internet connection is not Google's. It comes from the last internet speed test, and its number is the download speed in Mbps, such as `Great 809`. It is empty if there is no test result. Both speeds must be high enough for a rating.
+The rating of the internet connection is not Google's. It shows how the connection works now, not how fast it is: every 5 seconds, `top` sends one ping to the main router and to two public servers, 1.1.1.1 (Cloudflare) and 8.8.8.8 (Google), and it rates the last 2 minutes. That is about 24 rounds. A reply from either server counts.
 
-| Rating | Download | Upload |
+| Rating | Extra delay | Pings lost |
 | --- | --- | --- |
-| `Great` | at least 300 Mbps | at least 30 Mbps |
-| `OK` | at least 30 Mbps | at least 3 Mbps |
+| `Great` | under 30 ms | at most 1 |
+| `OK` | under 100 ms | at most 2 |
 | `Weak` | anything else | anything else |
+
+The number is the delay the internet adds to that of the router, such as `Great 6ms`, or the share of pings lost if that is what lowers the rating, such as `Weak 13%`. The delay is a median, so short spikes don't count. Instead of `online`, the connection shows `down` in red if the router answered three pings in a row while the servers didn't, and Google couldn't be reached either.
+
+There is no rating if the pings can't tell:
+
+- **The Mac is elsewhere or uses a VPN**: its pings don't go through the main router. `top` then shows only whether the connection is `online` or `down` according to Google, and does the same for the points if it can't reach them. To measure the connection from there, run a speed test with `t`.
+- **The Mac has a poor connection to the router**: more than a quarter of the pings to the router get no reply, or they take 50 ms or more.
+- **Something blocks pings**: no server ever replies, but Google can be reached.
 
 A device whose internet access is paused, here or in Google Home, shows `paused` instead of its download rate. Select it to see until when, if the pause has an end.
 
@@ -141,7 +149,7 @@ As `top` uses the mouse, selecting text takes an extra key in most terminals: ho
 In a window of at least 76 columns and 16 lines, the details are next to the histograms:
 
 - **For a device**: `device` is Google's rating of its connection, with the band, Wi-Fi generation and number of receive streams, such as `2 Rx`; if they don't fit, those are on a separate `link` line. `to device` is the measured speed from its point to the device itself, if it was tested on that point. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, type and hostname follow as far as there is room. What Google doesn't report is left out.
-- **For the internet connection**: the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested, how long the point has been up (`up`), and its number of devices online. In a narrow window, the age of the test is left out first, then `up`. `up` shows `down` for a point that doesn't answer, and is empty if the Mac is not on the same network. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
+- **For the internet connection**: `internet` is its extra delay and the pings lost in the last 2 minutes, or why there is no rating. `while busy` means that the rating is below `Great` while traffic used at least half the speed of the last speed test, or 20 Mbps if there is none. `speed` is the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested, how long the point has been up (`up`), and its number of devices online. In a narrow window, the age of the test is left out first, then `up`. `up` shows `down` for a point that doesn't answer. If the Mac is not on the same network, it only shows `down` for a point that Google says is offline. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
 The speeds to the main router come from the last `./wifi-reboot speed --mesh` or `--point`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` shows new results within about a minute.
 

@@ -62,6 +62,7 @@ API = "https://googlehomefoyer-pa.googleapis.com/v2"
 VENDOR_URL = "https://www.wireshark.org/download/automated/data/manuf"
 VENDOR_FILE = Path.home() / "Library/Caches/wifi-reboot/manuf"
 ROUTER_IP = "192.168.86.1"
+INTERNET_IPS = ("1.1.1.1", "8.8.8.8")  # what top pings: Cloudflare and Google
 PING_ROUNDS = 10
 PINGS_PER_ROUND = 5
 LIST_SECONDS = 60  # between fetches of the whole device list, by top and monitor
@@ -315,6 +316,25 @@ def on_local_network(ip):
     out = subprocess.run(["/sbin/route", "-n", "get", ip], capture_output=True, text=True).stdout
     return bool(re.search(r"interface: (?!utun|ppp|ipsec)", out)
                 and not re.search(r"destination: default|flags: <.*\bGATEWAY\b", out))
+
+
+def ping_internet(router):
+    """(ms to the main router, ms to the internet) by one ping; None for no reply.
+
+    Just None if this Mac doesn't reach the internet through that router, such as when it
+    is elsewhere or uses a VPN. The fastest of two servers counts, as one can have trouble.
+    """
+    out = subprocess.run(["/sbin/route", "-n", "get", INTERNET_IPS[0]],
+                         capture_output=True, text=True).stdout
+    gateway = re.search(r"gateway: (\S+)", out)
+    if not gateway or gateway[1] != router:
+        return None
+    pings = [subprocess.Popen(["/sbin/ping", "-c", "1", "-t", "2", ip], text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+             for ip in (router, *INTERNET_IPS)]
+    found = [re.search(r"time=([\d.]+)", ping.communicate()[0]) for ping in pings]
+    times = [float(t[1]) if t else None for t in found]
+    return times[0], min((t for t in times[1:] if t is not None), default=None)
 
 
 def check_same_network(ips):
@@ -1046,6 +1066,10 @@ class UsageSource:
         # Google answers HTTP 500 when asked for more than one result here.
         return self.get("speedTestResults?maxResultCount=1&prettyPrint=false")
 
+    def status(self):
+        """Google's view of the internet connection and the points: are they online?"""
+        return self.get("status?prettyPrint=false")
+
     def history(self, rng):
         size, span = self.HISTORY[rng]
         end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
@@ -1066,6 +1090,8 @@ def cmd_top(_):
     by_id = {ap["id"]: ap for ap in aps}
     points = {i: point_name(ap) for i, ap in by_id.items()}
     router = next((ap["id"] for ap in aps if is_main_router(ap)), None)
+    router_ip = (by_id[router].get("accessPointProperties", {}).get("ipAddress")
+                 if router else None) or ROUTER_IP
     source = UsageSource(cfg, token)
     vendors = load_vendors()  # before the display starts, because it can print
     found = source.stations()  # has the names of offline devices too, to tell namesakes apart
@@ -1113,7 +1139,8 @@ def cmd_top(_):
                      lambda i, pause: pause_station(i, pause, source), is_this_mac,
                      lambda: check_points(aps), source.speed_test, measure,
                      source.device_speeds, network,
-                     lambda i, name: rename_station(i, name, source))
+                     lambda i, name: rename_station(i, name, source),
+                     lambda: ping_internet(router_ip), source.status)
     except curses.error as e:
         raise Failure(f"this terminal can't show top ({e})")
     finally:

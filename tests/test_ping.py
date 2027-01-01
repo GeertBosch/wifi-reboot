@@ -58,5 +58,31 @@ class SameNetwork(unittest.TestCase):
         self.assertEqual(self.check(ROUTED, {"10.0.0.2"}), ["10.0.0.1", "10.0.0.2"])
 
 
+class PingInternet(unittest.TestCase):
+    def check(self, route, replies, router="172.16.0.1"):
+        def run(command, **_):
+            return subprocess.CompletedProcess(command, 0, route, "")
+
+        def ping(command, **_):
+            ms = replies.get(command[-1])
+            out = f"64 bytes from x: icmp_seq=0 ttl=57 time={ms} ms\n" if ms else "1 packets\n"
+            return mock.Mock(communicate=lambda: (out, None))
+
+        with (mock.patch.object(w.subprocess, "run", run),
+              mock.patch.object(w.subprocess, "Popen", ping)):
+            return w.ping_internet(router)
+
+    def test_fastest_reply_counts(self):
+        for replies, wanted in (
+                ({"172.16.0.1": 4.1, "1.1.1.1": 9.5, "8.8.8.8": 8.2}, (4.1, 8.2)),
+                ({"172.16.0.1": 4.1, "8.8.8.8": 12}, (4.1, 12)),
+                ({"172.16.0.1": 4.1}, (4.1, None)), ({}, (None, None))):
+            self.assertEqual(self.check(ROUTED, replies), wanted)
+
+    def test_not_through_the_router(self):
+        for route, router in ((ROUTED, "10.0.0.1"), (TUNNEL, "10.0.0.1"), ("", "10.0.0.1")):
+            self.assertIsNone(self.check(route, {"1.1.1.1": 9}, router))
+
+
 if __name__ == "__main__":
     unittest.main()

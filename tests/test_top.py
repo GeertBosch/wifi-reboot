@@ -754,11 +754,11 @@ class Drawing(unittest.TestCase):
         state.selected = None
 
         def line(width):
-            shown = text(top.details(state, width, 7, BASE)[:1])
+            shown = text(top.details(state, width, 7, BASE)[1:2])
             self.assertLessEqual(len(shown), width)
             return shown
 
-        self.assertEqual(line(40), "internet  …")
+        self.assertEqual(line(40), "speed     …")
         with self.assertRaises(ValueError):
             state.set_speed_test([], BASE)
         for response, wanted in (
@@ -766,26 +766,19 @@ class Drawing(unittest.TestCase):
                 (result("808569856", "739299904"), "↓809 ↑739 Mbps · 3h ago"),
                 (result("-8", "-8"), "test failed · 3h ago")):
             state.set_speed_test(response, BASE)
-            self.assertEqual(line(40), f"internet  {wanted}")
+            self.assertEqual(line(40), f"speed     {wanted}")
         state.set_speed_test(result("9400000000", "9300000000", 600), BASE)
-        self.assertEqual(line(28), "internet  ↓9400 ↑9300 Mbps")
+        self.assertEqual(line(28), "speed     ↓9400 ↑9300 Mbps")
         self.assertIn("↓9400 ↑9300 Mbps", text(top.frame(state, 100, 34, BASE)))
         state.press("down")
         self.assertNotIn("↓9400", text(top.frame(state, 100, 34, BASE)))
 
     def test_internet_rating(self):
-        for down, up, wanted in ((809, 739, ("Great 809", "great")), (300, 30, ("Great 300", "great")),
-                                 (299, 30, ("OK 299", "ok")), (900, 29, ("OK 900", "ok")),
-                                 (30, 3, ("OK 30", "ok")), (29, 30, ("Weak 29", "weak")),
-                                 (900, 2, ("Weak 900", "weak")), (0, 0, ("", ""))):
-            self.assertEqual(top.internet_rating((down * 1e6, up * 1e6, BASE)), wanted)
-        state = full_state()
-        self.assertNotRegex(text(top.frame(state, 100, 34, BASE)), "Internet +online +(Great|OK|Weak)")
-        state.speed_test = (809e6, 739e6, BASE)
-        for state.selected in (None, "d01"):
-            line = top.frame(state, 100, 34, BASE)[2]
-            self.assertRegex(text([line]), "Internet +online +Great 809 ")
-        self.assertIn("great", [style for part, style in line if "Great" in part])
+        for delay, lost, wanted in ((6, 0, ("Great 6ms", "great")), (29, 1, ("Great 29ms", "great")),
+                                    (30, 0, ("OK 30ms", "ok")), (6, 2, ("OK 10%", "ok")),
+                                    (99, 2, ("OK 99ms", "ok")), (100, 0, ("Weak 100ms", "weak")),
+                                    (50, 3, ("Weak 15%", "weak")), (300, 9, ("Weak 300ms", "weak"))):
+            self.assertEqual(top.internet_rating(delay, lost, 20), wanted)
 
     def test_list_shows_the_weakest_connection(self):
         def rated(word, score):
@@ -962,7 +955,8 @@ wifi_top.run(fetch_live, fetch_history, {"p": "Attic"}, lambda s: "kettle \\U000
              lambda s: "wired", (OSError,), restart=lambda point: "QUUX", pause=lambda i, on: "ZYGOTE",
              rename=lambda i, name: (f"NAMED{name}", name),
              router="p", fetch_speeds=dict, fetch_speed_test=dict, measure=lambda point: [1, 1],
-             fetch_device_speeds=dict, check_points=lambda: {"p": (300, None)})
+             fetch_device_speeds=dict, check_points=lambda: {"p": (300, None)},
+             ping=lambda: (1.0, 7.0), fetch_status=dict)
 print("RESTORED" if attrs() == before else "CHANGED", flush=True)
 """
 
@@ -1103,6 +1097,98 @@ class PointStatus(unittest.TestCase):
         self.state.points = {**POINTS, "ap2": "Greenhouse at the back of the garden"}
         for width in range(76, 101):  # the name gives way to the uptime
             self.assertRegex(text(top.frame(self.state, width, 34, BASE)), r"point +Green.*… · up 30m +│")
+
+
+class InternetCondition(unittest.TestCase):
+    def setUp(self):
+        self.state = top.State(POINTS, name_of, link_of, "ap1")
+
+    def ping(self, *results, every=5):
+        """Replace the pings by these rounds, the last one at BASE."""
+        self.state.pings.clear()
+        for n, result in enumerate(results, 1 - len(results)):
+            self.state.add_ping(result, BASE + n * every)
+
+    def check(self, up, rating, description, now=BASE):
+        found = self.state.internet(now)
+        self.assertEqual((found[0], found[1][0], found[2]), (up, rating, description))
+
+    def row(self):
+        return top.frame(self.state, 100, 34, BASE)[top.INTERNET]
+
+    def test_delay_beyond_the_router(self):
+        self.ping((4, 10), (4, 10))
+        self.check(None, "", "measuring…")
+        self.ping((4, 10), (4, 300), (5, 10), (4, 10))  # a spike doesn't matter
+        self.check(True, "Great 6ms", "6 ms · 0% loss")
+        self.assertRegex(text([self.row()]), "Internet +online +Great 6ms ")
+        self.ping(*[(9, 8)] * 24)
+        self.check(True, "Great 0ms", "0 ms · 0% loss")
+        self.assertEqual(len(self.state.pings), 24)
+        self.check(None, "", "…", BASE + top.PING_SECONDS)  # such as after sleep
+
+    def test_loss_counts_only_if_the_router_answers(self):
+        good, lost, unfair = (4, 10), (4, None), (None, None)
+        self.ping(*[good] * 20, lost, lost, lost, good)
+        self.check(True, "Weak 12%", "6 ms · 12% loss")
+        self.ping(*[good] * 18, *[unfair] * 6)
+        self.check(True, "Great 6ms", "6 ms · 0% loss")
+        self.ping(*[good] * 17, *[unfair] * 7)
+        self.check(None, "", "Mac's link is poor")
+        for result in (unfair, (80, 90)):
+            self.ping(*[result] * 24)
+            self.check(None, "", "Mac's link is poor")
+
+    def test_down_only_if_google_cannot_be_reached_either(self):
+        self.state.add_live(live((station("a"), 1, 1)), BASE - 60)
+        self.ping(*[(4, 10)] * 20, (4, None), (4, None))
+        self.assertTrue(self.state.internet(BASE)[0])
+        self.ping(*[(4, 10)] * 5, *[(4, None)] * 3)
+        self.check(False, "", "down · no replies")
+        self.state.selected = "a"  # the selected row has no colors
+        self.assertIn("down", [part.strip() for part, style in self.row() if style == "weak"])
+        self.state.selected = None
+        self.assertIn(("down · no replies", "weak"), top.details(self.state, 40, 11, BASE)[0])
+        self.state.add_live(live(), BASE - 1)
+        self.assertEqual(self.state.internet(BASE)[1][1], "weak")  # lossy, but not down
+        self.ping(*[(4, None)] * 24)
+        self.check(None, "", "no ping replies")
+
+    def test_while_busy(self):
+        self.state.add_live(live(net=(18_000_000, 0)), BASE)
+        self.ping(*[(4, 200)] * 5)
+        self.check(True, "Weak 196ms", "196 ms · 0% loss")
+        self.state.speed_test = (30e6, 5e6, BASE)
+        self.check(True, "Weak 196ms", "196 ms · 0% loss · while busy")
+        self.state.speed_test = (100e6, 5e6, BASE)
+        self.check(True, "Weak 196ms", "196 ms · 0% loss")
+        for width in range(top.PANEL_MIN, top.PANEL_MAX + 1):
+            self.assertLessEqual(len(text(top.details(self.state, width, 11, BASE)[:1])), width)
+
+    def test_what_google_says_away_from_home(self):
+        def status(wan, *points):
+            return {"wanConnectionStatus": wan,
+                    "apStatuses": [{"apId": i, "apState": s} for i, s in points] + [{}, None]}
+
+        self.ping(*[(4, 10)] * 5)
+        self.state.add_ping(None, BASE)  # left home
+        self.check(None, "", "…")
+        with self.assertRaises(ValueError):
+            self.state.set_status([], BASE)
+        self.state.set_status(status("WAN_ONLINE", ("ap1", "AP_ONLINE"), ("ap2", "AP_OFFLINE")), BASE)
+        self.check(True, "", "online, per Google")
+        self.check(None, "", "…", BASE + 60)  # too old
+        for _ in range(top.MISSES):
+            self.state.set_points({}, BASE)
+        self.assertEqual([self.state.point_status(i, BASE) for i in ("ap1", "ap2")],
+                         [("", ""), ("down", "weak")])
+        self.state.set_points({"ap1": (9000, None), "ap2": (9000, None)}, BASE)
+        self.assertEqual(self.state.point_status("ap2", BASE), ("2h", ""))  # it answers here
+        self.state.set_status(status("WAN_OFFLINE"), BASE)
+        self.check(False, "", "down, per Google")
+        for word in (None, "WAN_UNKNOWN", "NOT_ONLINE_YET", 7):
+            self.state.set_status(status(word), BASE)
+            self.check(None, "", "…")
 
 
 class Changes(unittest.TestCase):
