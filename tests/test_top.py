@@ -721,7 +721,7 @@ class Drawing(unittest.TestCase):
         screen = text(top.frame(state, 100, 34, BASE))
         self.assertRegex(screen, r"Attic +\(router\) +0 ")
         self.assertRegex(screen, r"Greenhouse +120 Mbps +10m +1 ")
-        self.assertRegex(screen, r"point +to router +tested +devices")
+        self.assertRegex(screen, r"point +to router +tested +up +devices")
         state.press("down")
         for size in ((100, 34), (80, 34)):
             screen = text(top.frame(state, *size, BASE))
@@ -1048,6 +1048,22 @@ class PointStatus(unittest.TestCase):
                       top.details(self.state, 40, 11, BASE))
         self.state.set_points({**answer, "ap2": (60, None)}, BASE)  # it is back
         self.assertEqual(self.state.point_status("ap2", BASE), ("60s", "ok"))
+
+    def test_uptime_in_the_list_of_points(self):
+        self.state.set_points({"ap1": (400000, None), "ap2": (300, None)}, BASE)
+        for width in range(top.PANEL_MIN, top.PANEL_MAX + 1):
+            lines = top.point_details(self.state, width, 10, BASE)
+            shown = [text([x]) for x in lines]
+            self.assertLessEqual(max(map(len, shown)), width)
+            if width < top.PANEL_UP:
+                self.assertNotIn(" up ", shown[0])
+                continue
+            end = shown[0].index(" up ") + 3  # the values line up with the heading
+            self.assertEqual([x[:end].split()[-1] for x in shown[1:]], ["4d", "5m"])
+            self.assertIn(("   5m", "ok"), lines[2])
+        for _ in range(top.MISSES):
+            self.state.set_points({"ap1": (400000, None)}, BASE)
+        self.assertIn((" down", "weak"), top.point_details(self.state, 50, 10, BASE)[2])
 
     def test_not_known_away_from_the_network(self):
         self.assertEqual(self.state.point_status("ap2", BASE), ("", ""))

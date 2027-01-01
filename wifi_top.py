@@ -33,7 +33,8 @@ BARS = {"live": 60, "1h": 60, "24h": 24, "30d": 30}  # bars that should fit in a
 AXIS = 11  # columns left of the bars
 PANEL_MIN, PANEL_MAX = 28, 50  # width of the details beside the charts
 PANEL_FAIR = 36  # what the details keep before the charts get a column for every bar
-PANEL_AGED = 40  # from this width, the list of points shows how old the speeds are
+PANEL_UP = 36  # from this width, the list of points shows how long they have been up
+PANEL_AGED = 45  # from this width, it also shows how old the speeds are
 MISSES = 3  # failed checks in a row before a point counts as down; busy ones can miss one
 RECENT_BOOT = 1800  # seconds; Google can list devices on the wrong point for this long
 RECENT_CHANGE = 60  # seconds that a device that joined, left or moved stands out
@@ -1260,24 +1261,27 @@ def internet_details(state, width, now):
 
 
 def point_details(state, width, height, now):
-    """The points, with the speed of their connection to the router and their devices."""
+    """The points, with the speed of their connection to the router, uptime and devices."""
     aged = 7 if width >= PANEL_AGED else 0  # width of the column with the age of the speed
-    left = width - aged - 9  # name and speed; the rest is for " 17+wired"
-    out = [[(pad("point", left - 9) + "to router" + pad("tested", aged, True) + " devices",
-             "dim")]]
+    up = 5 if width >= PANEL_UP else 0  # and of the one with the uptime
+    left = width - aged - up - 9  # name and speed; the rest is for " 17+wired"
+    out = [[(pad("point", left - 9) + "to router" + pad("tested", aged, True)
+             + pad("up", up, True) + " devices", "dim")]]
     counts = {}
     for s in state.live_stations.values():
         if s.get("connected"):
             counts[point_id(s)] = counts.get(point_id(s), 0) + 1
     for i in state.ordered_points():
         speed, tested, speed_style = state.to_router(i, now)
+        status, status_style = state.point_status(i, now)
         count = str(counts.get(i, 0))
         if not state.samples:
             count = "…"
         plug = "+wired" if state.wired.get(i) else ""
         out.append([(pad(clean(state.points[i]), left - 1 - len(speed)) + " ",
-                     state.point_status(i, now)[1]),
-                    (speed + pad(tested, aged, True), speed_style), (f"{count:>3}{plug}", "")])
+                     status_style),
+                    (speed + pad(tested, aged, True), speed_style),
+                    (pad(status, up, True), status_style), (f"{count:>3}{plug}", "")])
     if len(out) > height:
         out[height - 1:] = [[(f"and {len(out) - height + 1} more", "dim")]]
     return out
