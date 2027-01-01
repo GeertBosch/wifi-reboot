@@ -773,6 +773,12 @@ class Drawing(unittest.TestCase):
         state.press("down")
         self.assertNotIn("↓9400", text(top.frame(state, 100, 34, BASE)))
 
+    def test_device_rating_is_at_most_100(self):
+        for given, wanted in (("436", "Great 100"), ("100", "Great 100"), ("72", "Great 72")):
+            self.assertEqual(top.rating({"speed": {
+                "speedRating": "GREAT", "speedText": "Great", "numericSpeedRating": given}}),
+                (wanted, "great"))
+
     def test_internet_rating(self):
         for extra, lost, wanted in ((-3, 0, "Great 100"), (10, 0, "Great 100"), (20, 0, "Great 85"),
                                     (30, 0, "Great 70"), (31, 0, "OK 69"), (100, 0, "OK 30"),

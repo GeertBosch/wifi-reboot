@@ -293,7 +293,8 @@ def rating(record):
         return None
     word = str(speed.get("speedRating") or "")
     text = clean(speed.get("speedText") or word.capitalize())
-    score = number(speed, "numericSpeedRating")
+    # Google's scale ends at 100, but some old devices get hundreds.
+    score = min(100, number(speed, "numericSpeedRating"))
     if score:
         text = f"{text} {score}".strip()
     return (text, RATINGS.get(word, "")) if text else None
