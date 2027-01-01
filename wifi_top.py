@@ -85,6 +85,8 @@ HELP = (
     "red, as is the word offline. The point of a device that moved to it is green for as long, "
     "or dark red if the point is now unknown.",
     "",
+    "Instead of a point, offline 3h marks a device that was last online 3 hours ago.",
+    "",
     "Rates are bits per second (k = 1,000, M = 1,000,000). Totals are bytes, decimal.",
     "",
     "Data notes:",
@@ -417,6 +419,7 @@ class State:
         self.points, self.name, self.link = points, name, link
         self.router = router  # id of the main router
         self.network = ""  # name of the Wi-Fi network
+        self.seen = {}  # id: when a sample last had the device online
         self.lock = threading.RLock()
         self.samples = deque(maxlen=MAX_SAMPLES)
         self.live_stations = {}
@@ -470,6 +473,7 @@ class State:
             self.note_changes(stations, now)
             self.samples.append(sample)
             self.live_stations = stations
+            self.seen.update((i, now) for i, s in stations.items() if s.get("connected"))
             self.updated["live"] = now
             self.errors.pop("live", None)
 
@@ -638,6 +642,13 @@ class State:
             out.setdefault(i, (s, False))  # Google may not list it anymore
         return out
 
+    def last_seen(self, station):
+        """When an offline device was last online; None if unknown.
+
+        Google's record can be minutes old, from before the device was last online.
+        """
+        return max(last_seen(station) or 0, self.seen.get(station["id"], 0)) or None
+
     def recent(self):
         """{id: average down+up over the last SORT_SECONDS of samples}"""
         if not self.samples:
@@ -689,6 +700,7 @@ class State:
             row = {"id": i, "name": self.label(self.name, s), "point": clean(point),
                    "on": point_id(s) if online else None,
                    "rating": self.rating(s) if online else ("", ""), "online": online,
+                   "seen": None if online else self.last_seen(s),
                    "paused": online and bool(paused(s, 0)),
                    "now": latest.get(i, (0, 0)), "total": used, "recent": recent.get(i, 0)}
             searched = (row["name"], row["point"] if online else "", str(s.get("ipAddress", "")))
@@ -1143,10 +1155,9 @@ def panel_width(width):
 
 
 def last_seen(station):
+    """When Google last saw an offline device online, or None if it has no record."""
     t = timestamp(station.get("lastSeen"))
-    if t is None or t < 365 * 86400:  # Google sends 1970 when it has no record
-        return ""
-    return time.strftime("%b %d %H:%M", time.localtime(t))
+    return t if t and t > 365 * 86400 else None  # Google sends 1970 when it has no record
 
 
 def point_id(station):
@@ -1226,8 +1237,9 @@ def device_details(state, station, online, width, now):
     if tested:
         speed += f" · {tested} ago"
     to_device = state.to_device(station, now) if online else ("", "")
+    seen = None if online else state.last_seen(station)
     fields = [("status", [(paused(station, now), "ok") if online else ("offline", changed)]),
-              ("last seen", [("" if online else last_seen(station), "")]),
+              ("last seen", [(time.strftime("%b %d %H:%M", time.localtime(seen)) if seen else "", "")]),
               ("device", device),
               ("link", [(link, "")]),
               ("point", [(point_name, changed),
@@ -1497,9 +1509,10 @@ def main_frame(state, width, height, now):
         cells += ["", ""] if live else (
             [amount(v) for v in row["total"]] if history else ["…", "…"])
         style = "sel" if n == at else "" if row["online"] else "dim"
+        point = row["point"] + (f" {age(now - row['seen'])}" if row["seen"] else "")
         out.append(boxed(table_row(c, "▶ " if n == at else "  ",
                                    (row["name"], state.name_style(row["id"], now)),
-                                   (row["point"], state.point_style(row["id"], row["on"], now)),
+                                   (point, state.point_style(row["id"], row["on"], now)),
                                    row["rating"], cells, style), width))
     empty = "no device matches" if state.filter else "no devices"
     if not loaded:

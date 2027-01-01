@@ -1202,6 +1202,36 @@ class Changes(unittest.TestCase):
         self.assertEqual(self.styles("toaster-b", 64), ("left", "left"))
         self.assertEqual(self.styles("toaster-b", 65), ("dim", "dim"))
 
+    def test_how_long_a_device_has_been_offline(self):
+        def point(after):
+            lines = text(top.frame(self.state, 100, 34, BASE + after)).splitlines()
+            return next(re.search(r"offline( \d+\w)?|Greenhouse", line)[0]
+                        for line in lines if "toaster-b" in line)
+
+        def listed(**fields):
+            self.state.set_history("1h", history([(60, 5, 5)], [
+                ({**station("b", "ap2", False), **fields}, [(60, 5, 5)])]), BASE)
+
+        self.state.range = "1h"
+        self.state.seen.clear()  # b has not been online since top started
+        self.add(1, self.a)
+        for fields, wanted in (({"lastSeen": stamp(BASE - 3 * 3600)}, "offline 3h"),
+                               ({"lastSeen": stamp(BASE - 26 * 86400)}, "offline 26d"),
+                               ({"lastSeen": "1970-01-01T00:00:00Z"}, "offline"),
+                               ({}, "offline")):
+            listed(**fields)
+            self.assertEqual(point(5), wanted)
+        listed(lastSeen=stamp(BASE - 3 * 3600))
+        self.add(10, self.a, self.b)
+        self.assertEqual(point(10), "Greenhouse")
+        self.add(15, self.a)  # Google's record is now from before it was online
+        self.assertEqual(point(310), "offline 5m")
+        listed(lastSeen=stamp(BASE + 70))  # it was back while top had no data
+        self.assertEqual(point(310), "offline 4m")
+        self.state.selected = "b"
+        self.assertIn(time.strftime("last seen %b %d %H:%M", time.localtime(BASE + 70)),
+                      text(top.details(self.state, 40, 11, BASE + 310)))
+
 
 class SpeedTests(unittest.TestCase):
     def setUp(self):

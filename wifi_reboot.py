@@ -747,12 +747,6 @@ def duration(seconds):
     return f"{seconds}s"
 
 
-def last_seen(s):
-    """When Google last saw an offline device online, or None if it has no record."""
-    t = wifi_top.timestamp(s.get("lastSeen"))
-    return t if t and t > 365 * 86400 else None  # Google sends 1970 when it has no record
-
-
 class ListHistory:
     """When entries entered and left Google's list while this program was running."""
 
@@ -788,7 +782,7 @@ class ListHistory:
 
     def activity(self, i, s):
         """Last activity of an offline device, according to Google or to this program."""
-        times = [t for t in (last_seen(s), self.online.get(i)) if t]
+        times = [t for t in (wifi_top.last_seen(s), self.online.get(i)) if t]
         if times:
             return f"last active {duration(time.time() - max(times))} ago"
         return f"never online in {duration(time.monotonic() - self.start)} of monitoring"

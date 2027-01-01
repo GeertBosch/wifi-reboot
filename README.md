@@ -100,6 +100,8 @@ The rating of the internet connection is not Google's. It comes from the last in
 
 A device whose internet access is paused, here or in Google Home, shows `paused` instead of its download rate. Select it to see until when, if the pause has an end.
 
+A device that is offline but has usage in the range shows for how long instead of its point, such as `offline 3h`.
+
 While the Mac is on the same network, `top` asks every point for its status page each 5 seconds, and colors the name of a point that needs attention:
 
 - **Red**: the point is down. It hasn't answered for about 15 seconds, while other points do.
