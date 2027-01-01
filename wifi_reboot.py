@@ -142,16 +142,39 @@ def is_main_router(ap):
     return bool(ap.get("accessPointProperties", {}).get("isGroupRoot"))
 
 
+def fetch_status(ip, timeout):
+    """A point's local status page. Raises Failure if unreadable."""
+    url = f"http://{ip}/api/v1/status"
+    try:
+        if any(f and f.isatty() for f in (sys.stdin, sys.stdout, sys.stderr)):
+            # Not curl, because Terminal shows every command that runs in its title bar.
+            with requests.Session() as session:
+                session.trust_env = False  # no proxy for local addresses
+                page = session.get(url, timeout=timeout, allow_redirects=False).json()
+        else:
+            # curl, because macOS blocks Python from local devices in background jobs.
+            res = subprocess.run(["/usr/bin/curl", "-sS", "-m", str(timeout), url],
+                                 capture_output=True, text=True)
+            if res.returncode:
+                raise Failure(res.stderr.strip() or f"curl failed ({res.returncode})")
+            page = json.loads(res.stdout)
+    except requests.Timeout:
+        raise Failure(f"no answer within {timeout} seconds")
+    except ValueError:  # before RequestException, as the JSON error of requests is both
+        raise Failure("unexpected response")
+    except requests.RequestException as e:  # its own text is long and has the URL
+        raise Failure(f"can't connect ({type(e).__name__})")
+    if not isinstance(page, dict):
+        raise Failure("unexpected response")
+    return page
+
+
 def status_page(ip):
     """A point's local status page, or {} if unreadable."""
-    # curl, because macOS blocks Python from local devices in background jobs.
-    res = subprocess.run(["/usr/bin/curl", "-s", "-m", "4", f"http://{ip}/api/v1/status"],
-                         capture_output=True, text=True)
     try:
-        page = json.loads(res.stdout)
-    except ValueError:
+        return fetch_status(ip, 4)
+    except Failure:
         return {}
-    return page if isinstance(page, dict) else {}
 
 
 def point_status(ip):
@@ -261,13 +284,13 @@ def read_status(ip, statuses, errors):
     """Keep trying to read a point's status page; busy points can stall."""
     end = time.monotonic() + 30
     while time.monotonic() < end:
-        res = subprocess.run(["/usr/bin/curl", "-sS", "-m", "3", f"http://{ip}/api/v1/status"],
-                             capture_output=True, text=True)
         try:
-            statuses[ip] = json.loads(res.stdout)["system"]
+            statuses[ip] = fetch_status(ip, 3)["system"]
             return
-        except (ValueError, KeyError, TypeError):
-            errors[ip] = res.stderr.strip() or "unexpected response"
+        except Failure as e:
+            errors[ip] = str(e)
+        except KeyError:
+            errors[ip] = "unexpected response"
         time.sleep(0.5)
 
 
