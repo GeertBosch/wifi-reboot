@@ -106,9 +106,9 @@ HELP = (
     "• Ratings of devices are Google's own. On a point other than the main router they seem to be "
     "capped by a value that is the same for all points, whatever their speed.",
     "• The rating of the internet connection is this program's own. It is from pings in the last "
-    "2 minutes, with the delay that the internet adds to that of the router, or the share of "
-    "pings lost if that is what lowers it. Great is under 30 ms and at most 1 ping lost, OK "
-    "under 100 ms and at most 2. There is no rating if this Mac is elsewhere, uses a VPN or has "
+    "2 minutes, with the time they take, or the share of pings lost if that is what lowers it. "
+    "Great is under 30 ms more than pings to the router take and at most 1 ping lost, OK under "
+    "100 ms more and at most 2. There is no rating if this Mac is elsewhere, uses a VPN or has "
     "a poor connection to the router.",
     "• Away from home, whether the internet connection and the points are down is what Google "
     "says.",
@@ -372,15 +372,17 @@ def parse_status(response):
              if r.get("apId")})
 
 
-def internet_rating(delay, lost, rounds):
+def internet_rating(ms, extra, lost, rounds):
     """(text, style) for our own rating of the internet connection, by its pings.
 
-    The text has the delay in ms, or the share of pings lost if that is what lowers it.
+    ms is how long they take, and extra how much longer than those to the router. The text has
+    ms, as extra is a difference of two varying times, which can be near zero or negative. It
+    has the share of pings lost instead if that is what lowers the rating.
     """
     by_loss = next(n for n, (_, most, _) in enumerate(INTERNET_RATINGS) if lost <= most)
-    by_delay = next(n for n, (_, _, below) in enumerate(INTERNET_RATINGS) if delay < below)
+    by_delay = next(n for n, (_, _, below) in enumerate(INTERNET_RATINGS) if extra < below)
     word = INTERNET_RATINGS[max(by_loss, by_delay)][0]
-    value = f"{100 * lost / rounds:.0f}%" if by_loss > by_delay else f"{delay:.0f}ms"
+    value = f"{100 * lost / rounds:.0f}%" if by_loss > by_delay else f"{ms:.0f}ms"
     return f"{word} {value}", RATINGS[word.upper()]
 
 
@@ -624,10 +626,11 @@ class State:
         replies = [p for p in fair if p[2] is not None]
         if not replies:  # but Google can be reached, so something blocks them
             return None, ("", ""), "no ping replies"
-        delay = max(0, median(p[2] for p in replies) - median(p[1] for p in replies))
+        ms = median(p[2] for p in replies)
+        extra = ms - median(p[1] for p in replies)
         lost = len(fair) - len(replies)
-        rated = internet_rating(delay, lost, len(fair))
-        text = f"{delay:.0f} ms · {100 * lost / len(fair):.0f}% loss"
+        rated = internet_rating(ms, extra, lost, len(fair))
+        text = f"{ms:.0f} ms · {100 * lost / len(fair):.0f}% loss"
         if rated[1] != "great" and self.busy_line(now):
             text += " · while busy"
         return True, rated, text
