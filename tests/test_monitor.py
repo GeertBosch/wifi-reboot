@@ -29,12 +29,12 @@ class Renames(FreshNames):
         self.assertEqual(
             self.renames([device("Old")], [device("Old")], [device("New")], [device("New")],
                          [device("iPhone")]),
-            [[], ["RENAMED      Old -> New"], [],
-             ["RENAMED      New -> iPhone  (automatic name)"]])
+            [[], ["RENAMED      1A2B3C  Old -> New"], [],
+             ["RENAMED      1A2B3C  New -> iPhone  (automatic name)"]])
 
     def test_renamed_while_not_listed(self):
         self.assertEqual(self.renames([device("Old")], [], [device("New")]),
-                         [[], ["RENAMED      Old -> New"]])
+                         [[], ["RENAMED      1A2B3C  Old -> New"]])
 
     def test_new_devices_are_not_renamed(self):
         self.assertEqual(self.renames([], [device("Old")]), [[]])
@@ -43,14 +43,15 @@ class Renames(FreshNames):
         other = device("Watch", "id-777777")
         self.assertEqual(self.renames([device("Watch"), other], [device("Kettle"), other],
                                       [device("Watch"), other]),
-                         [["RENAMED      Watch (1A2B3C) -> Kettle"],
-                          ["RENAMED      Kettle -> Watch (1A2B3C)"]])
+                         [["RENAMED      1A2B3C  Watch (1A2B3C) -> Kettle"],
+                          ["RENAMED      1A2B3C  Kettle -> Watch (1A2B3C)"]])
 
     def test_hostnames(self):
         bare = device("Unnamed device", automatic="Unnamed device")
         host = {**bare, "dhcpHostname": "tv"}
         self.assertEqual(self.renames([host], [bare], [host], [device("tv")], [bare]),
-                         [[], [], [], ["RENAMED      tv -> unnamed (1A2B3C)  (automatic name)"]])
+                         [[], [], [],
+                          ["RENAMED      1A2B3C  tv -> unnamed (1A2B3C)  (automatic name)"]])
 
 
 ONLINE = {"connected": True, "wirelessBand": "BAND_5000_MHZ"}
@@ -140,8 +141,9 @@ class Watching(FreshNames):
         self.watch(self.on)
         self.assertEqual(self.see({**self.on, "apId": "q", "wirelessBand": None}), [])
         self.assertEqual(self.see(self.on), [])
-        self.assertEqual(self.see({**self.on, "apId": "q"}), ["MOVED        Pot  Attic -> Hall"])
-        self.assertEqual(self.see(), ["LEFT         Pot"])
+        self.assertEqual(self.see({**self.on, "apId": "q"}),
+                         ["MOVED        1A2B3C  Pot  Attic -> Hall"])
+        self.assertEqual(self.see(), ["LEFT         1A2B3C  Pot"])
         self.list.assert_not_called()
 
     def test_when_a_joining_device_was_last_active(self):
@@ -160,10 +162,10 @@ class Watching(FreshNames):
         other = device("Pan", "id-2")
         self.watch(self.on, other)
         self.assertEqual(self.see(self.on, listed=[self.on, {**other, "friendlyName": "Wok"}]),
-                         ["RENAMED      Pan -> Wok"])
+                         ["RENAMED      id-2  Pan -> Wok"])
         # The list doesn't decide for devices that are online.
         self.assertEqual(self.see(self.on, listed=[device("Lid"), other]),
-                         ["RENAMED      Wok -> Pan"])
+                         ["RENAMED      id-2  Wok -> Pan"])
 
     def test_reports_trouble_once_and_goes_on(self):
         self.watch(self.on)
@@ -171,7 +173,7 @@ class Watching(FreshNames):
                          ["Can't read the online devices, will keep trying: no"])
         self.assertEqual(self.see(KeyError("x")), [])
         self.assertEqual(self.see(listed=w.Failure("no")), [
-            "Can read the online devices again.", "LEFT         Pot",
+            "Can read the online devices again.", "LEFT         1A2B3C  Pot",
             "Can't read the device list, will keep trying: no"])
         self.assertEqual(self.see(), [])
         self.assertEqual(self.see(listed=[]), ["Can read the device list again."])
@@ -179,8 +181,8 @@ class Watching(FreshNames):
     def test_offline_entries_only_if_asked(self):
         for asked in (False, True):
             self.watch(offline_entries=asked)
-            self.assertEqual([m[:8] for m in self.see(listed=[device("Pot")])],
-                             ["APPEARED"] if asked else [])
+            self.assertEqual([m[:25] for m in self.see(listed=[device("Pot")])],
+                             ["APPEARED     1A2B3C  Pot "] if asked else [])
             self.assertEqual(self.watcher.returned, 1)
 
     def test_summary(self):
@@ -214,8 +216,8 @@ class Commands(WithLog):
 
     def check(self, logged):
         self.assertEqual([logged[0], logged[2]],
-                         ["RENAMED      Old -> New", "RENAMED      New -> Newer"])
-        self.assertRegex(logged[1], "^JOINED +New ")
+                         ["RENAMED      1A2B3C  Old -> New", "RENAMED      1A2B3C  New -> Newer"])
+        self.assertRegex(logged[1], "^JOINED       1A2B3C  New ")
         self.assertEqual(len(logged), 3)
 
     def test_monitor(self):

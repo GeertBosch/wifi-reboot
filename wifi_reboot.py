@@ -714,12 +714,22 @@ def remember_names(found):
     return found
 
 
+def station_code(i):
+    """The end of a device's id, which tells namesakes apart."""
+    return i[-6:]
+
+
 def station_name(s):
     """A device's name, with the end of its id if it has none or shares it."""
     name = own_name(s)
     if not name or same_name(name) in shared_names:
-        name = f"{name.strip() or 'unnamed'} ({s['id'][-6:]})"
+        name = f"{name.strip() or 'unnamed'} ({station_code(s['id'])})"
     return name
+
+
+def station_event(event, i, text):
+    """A message about the device with this id."""
+    return f"{event:<11}  {station_code(i)}  {text}"
 
 
 def station_link(s):
@@ -768,8 +778,8 @@ class ListHistory:
             before = self.names.get(i, name)
             if name[0] != before[0] and name[1] != before[1]:
                 automatic = name[0] == s.get("automaticFriendlyName")
-                out.append(f"RENAMED      {before[2]} -> {name[2]}"
-                           + ("  (automatic name)" if automatic else ""))
+                out.append(station_event("RENAMED", i, f"{before[2]} -> {name[2]}"
+                                         + ("  (automatic name)" if automatic else "")))
             self.names[i] = name
         return sorted(out)
 
@@ -794,16 +804,16 @@ class ListHistory:
             else:
                 note = "first time since monitoring began"
             if not new[i].get("connected"):  # otherwise it is reported as JOINED
-                out.append(f"APPEARED     {station_name(new[i])}  "
-                           f"{self.activity(i, new[i])}  ({note})")
+                out.append(station_event("APPEARED", i, f"{station_name(new[i])}  "
+                                         f"{self.activity(i, new[i])}  ({note})"))
         for i in old.keys() - new.keys():
             self.gone[i] = now
             since = self.listed[i]
             note = (f"listed for {duration(now - since)}" if since is not None
                     else f"listed for at least {duration(now - self.start)}")
             if not old[i].get("connected"):  # otherwise it is reported as LEFT
-                out.append(f"DISAPPEARED  {station_name(old[i])}  "
-                           f"{self.activity(i, old[i])}  ({note})")
+                out.append(station_event("DISAPPEARED", i, f"{station_name(old[i])}  "
+                                         f"{self.activity(i, old[i])}  ({note})"))
         return sorted(out)
 
 
@@ -837,15 +847,15 @@ def station_changes(old, new, offline, history, points, vendors):
         maker = vendor(mac, vendors)
         known = i in offline or i in history.online
         earlier = history.activity(i, offline.get(i, {})) if known else "was not in Google's list"
-        out.append(f"JOINED       {station_name(s)}  {s.get('ipAddress', '?')}  "
-                   f"{station_link(s)}  {wifi_top.point_label(s, points)}  "
-                   + (f"{mac}  " if mac else "") + (f"{maker}  " if maker else "")
-                   + f"({earlier})")
+        out.append(station_event("JOINED", i, f"{station_name(s)}  {s.get('ipAddress', '?')}  "
+                                 f"{station_link(s)}  {wifi_top.point_label(s, points)}  "
+                                 + (f"{mac}  " if mac else "") + (f"{maker}  " if maker else "")
+                                 + f"({earlier})"))
     for i in left:
-        out.append(f"LEFT         {station_name(old[i])}")
+        out.append(station_event("LEFT", i, station_name(old[i])))
     for i in moved:
         a, b = (wifi_top.point_label(s, points) for s in (old[i], new[i]))
-        out.append(f"MOVED        {station_name(new[i])}  {a} -> {b}")
+        out.append(station_event("MOVED", i, f"{station_name(new[i])}  {a} -> {b}"))
     return sorted(out)
 
 

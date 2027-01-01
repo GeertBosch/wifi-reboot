@@ -178,6 +178,8 @@ To also stop the Mac from idle sleeping:
 caffeinate -i ./wifi-reboot monitor
 ```
 
+After the event comes the end of the device's id, such as `1A2B3C`. It stays the same when the device is renamed, and tells devices with the same name apart.
+
 | Event | Meaning |
 | --- | --- |
 | `JOINED`, `LEFT`, `MOVED` | A device came online, went offline or switched to another point |
