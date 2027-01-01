@@ -786,11 +786,11 @@ class Drawing(unittest.TestCase):
                                     (6, 1, "Great 80"), (6, 2, "OK 50"), (6, 3, "Weak 29"),
                                     (6, 12, "Weak 1"), (6, 24, "Weak 1"), (65, 1, "OK 50"),
                                     (300, 2, "Weak 16")):
-            self.assertEqual(top.internet_rating(extra, lost),
+            self.assertEqual(top.internet_rating(top.ping_score(extra, lost)),
                              (wanted, top.RATINGS[wanted.split()[0].upper()]))
         before = 100
         for extra in range(-50, 2000):  # it never leaves the range, or rises with the delay
-            now = int(top.internet_rating(extra, 0)[0].split()[1])
+            now = int(top.internet_rating(top.ping_score(extra, 0))[0].split()[1])
             self.assertTrue(1 <= now <= before, extra)
             before = now
 
@@ -1125,7 +1125,7 @@ class InternetCondition(unittest.TestCase):
 
     def check(self, up, rating, description, now=BASE):
         found = self.state.internet(now)
-        self.assertEqual((found[0], found[1][0], found[2]), (up, rating, description))
+        self.assertEqual((found[0], found[1][0], found[2][0]), (up, rating, description))
 
     def row(self):
         return top.frame(self.state, 100, 34, BASE)[top.INTERNET]
@@ -1167,6 +1167,24 @@ class InternetCondition(unittest.TestCase):
         self.assertEqual(self.state.internet(BASE)[1][1], "weak")  # lossy, but not down
         self.ping(*[(4, None)] * 24)
         self.check(None, "", "no ping replies")
+
+    def test_lowest_of_the_pings_and_the_last_speed_test(self):
+        self.ping(*[(4, 10)] * 5)
+        for down, up, wanted in ((809, 739, "Great 100"), (500, 50, "Great 100"), (300, 739, "Great 70"),
+                                 (299, 739, "Great 70"), (290, 739, "OK 69"), (809, 30, "Great 70"),
+                                 (30, 50, "OK 30"), (809, 3, "OK 30"), (809, 2, "Weak 20"),
+                                 (1, 1, "Weak 2"), (0, 0, "Great 100"), (-1, -1, "Great 100")):
+            self.state.speed_test = (down * 1e6, up * 1e6, BASE - 90 * 86400)
+            self.check(True, wanted, "10 ms · 0% loss")
+        self.state.speed_test = (809e6, 2e6, BASE)  # only what lowers the rating stands out
+        lines = top.details(self.state, 40, 11, BASE)
+        self.assertIn(("10 ms · 0% loss", "great"), lines[0])
+        self.assertEqual(lines[1][1:4], [("↓809", "down"), (" ", ""), ("↑2", "weak")])
+        self.ping(*[(4, 400)] * 5)
+        self.state.speed_test = (809e6, 739e6, BASE)
+        self.check(True, "Weak 9", "400 ms · 0% loss")
+        self.state.add_ping(None, BASE)  # elsewhere, an old test alone says too little
+        self.check(None, "", "…")
 
     def test_while_busy(self):
         self.state.add_live(live(net=(18_000_000, 0)), BASE)

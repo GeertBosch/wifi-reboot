@@ -47,6 +47,8 @@ RATINGS = {"WEAK": "weak", "OK": "ok", "GREAT": "great"}  # Google's word -> sty
 INTERNET_RATINGS = (("Great", 70), ("OK", 30), ("Weak", 1))  # the lowest score for each
 DELAY_SCORES = ((10, 100), (30, 70), (100, 30), (500, 1))  # (ms of extra delay, score)
 LOSS_SCORES = ((0, 100), (1, 80), (2, 50), (3, 29), (12, 1))  # (pings lost of about 24, score)
+DOWN_SCORES = ((0, 1), (30, 30), (300, 70), (500, 100))  # (Mbps in the last speed test, score)
+UP_SCORES = ((0, 1), (3, 30), (30, 70), (50, 100))
 PING_SECONDS = 120  # how long a ping counts for the rating of the internet connection
 ROUTER_SLOW = 50  # ms; if the router itself takes this long, pings say little about the internet
 BUSY = 20e6  # bits per second that count as busy if the speed of the connection isn't known
@@ -106,10 +108,11 @@ HELP = (
     "• Live starts empty: it holds what was seen since the program started.",
     "• Ratings of devices are Google's own. On a point other than the main router they seem to be "
     "capped by a value that is the same for all points, whatever their speed.",
-    "• The rating of the internet connection is this program's own. It is from pings in the last "
-    "2 minutes, with a score from 1 to 100. Great is 70 or more: pings take at most 30 ms longer "
-    "than those to the router, and at most 1 is lost. OK is 30 or more: at most 100 ms longer "
-    "and 2 lost. There is no rating if this Mac is elsewhere, uses a VPN or has "
+    "• The rating of the internet connection is this program's own. It is a score from "
+    "1 to 100, the lowest of those for pings in the last 2 minutes and for the last speed test. "
+    "Great is 70 or more: pings take at most 30 ms longer than those to the router, at most 1 is "
+    "lost, and the speed is at least 300 Mbps down and 30 up. OK is 30 or more: at most 100 ms "
+    "longer, 2 lost, and at least 30 Mbps down and 3 up. There is no rating if this Mac is elsewhere, uses a VPN or has "
     "a poor connection to the router.",
     "• Away from home, whether the internet connection and the points are down is what Google "
     "says.",
@@ -382,13 +385,26 @@ def score(value, scale):
     return scale[-1][1]
 
 
-def internet_rating(extra, lost):
-    """(text, style) for our own rating of the internet connection, with a score from 1 to 100.
+def ping_score(extra, lost):
+    """A score from 1 to 100 for the pings to the internet: the worst of delay and loss.
 
-    extra is how many ms longer pings to the internet take than those to the router, and lost
-    how many got no reply. The worst of the two counts.
+    extra is how many ms longer they take than those to the router, and lost how many got no
+    reply.
     """
-    points = round(min(score(extra, DELAY_SCORES), score(lost, LOSS_SCORES)))
+    return min(score(extra, DELAY_SCORES), score(lost, LOSS_SCORES))
+
+
+def speed_scores(result):
+    """Scores from 1 to 100 for the download and upload speed; none without a good test."""
+    down, up, _ = result or (0, 0, 0)
+    if down <= 0 or up <= 0:  # no test, or an aborted one
+        return ()
+    return score(down / 1e6, DOWN_SCORES), score(up / 1e6, UP_SCORES)
+
+
+def internet_rating(*scores):
+    """(text, style) for our own rating of the internet connection: the lowest score counts."""
+    points = round(min(scores))
     word = next(word for word, least in INTERNET_RATINGS if points >= least)
     return f"{word} {points}", RATINGS[word.upper()]
 
@@ -610,37 +626,39 @@ class State:
                                   for n, limit in enumerate(limits))
 
     def internet(self, now):
-        """(is it up?, (text, style) of its rating, description) for the internet connection.
+        """(is it up?, its rating, what pings say) for the internet connection.
 
-        Whether it is up is None if not known.
+        Whether it is up is None if not known. The others are (text, style); the rating also
+        counts the last speed test, but there is none without pings, as only they are recent.
         """
         pings = [p for p in self.pings if p[0] > now - PING_SECONDS]
         if not pings:  # this Mac is elsewhere, so there is only what Google says
             up = self.google_says(self.wan_up, now)
             says = {True: "online, per Google", False: "down, per Google"}
-            return up, ("", ""), says.get(up, "…")
+            return up, ("", ""), (says.get(up, "…"), "weak" if up is False else "")
         # Without a reply from the router, a lost ping says nothing about the internet.
         fair = [p for p in pings if p[1] is not None]
         recent = pings[-MISSES:]
         google = self.updated.get("live", -math.inf)  # proof that the internet works
         if (len(recent) == MISSES and google < recent[0][0]
                 and all(p[1] is not None and p[2] is None for p in recent)):
-            return False, ("", ""), "down · no replies"
+            return False, ("", ""), ("down · no replies", "weak")
         if len(pings) < MISSES:
-            return None, ("", ""), "measuring…"
+            return None, ("", ""), ("measuring…", "")
         if len(fair) < 0.75 * len(pings) or median(p[1] for p in fair) >= ROUTER_SLOW:
-            return None, ("", ""), "Mac's link is poor"
+            return None, ("", ""), ("Mac's link is poor", "")
         replies = [p for p in fair if p[2] is not None]
         if not replies:  # but Google can be reached, so something blocks them
-            return None, ("", ""), "no ping replies"
+            return None, ("", ""), ("no ping replies", "")
         ms = median(p[2] for p in replies)
         extra = ms - median(p[1] for p in replies)
         lost = len(fair) - len(replies)
-        rated = internet_rating(extra, lost)
+        points = ping_score(extra, lost)
+        style = internet_rating(points)[1]
         text = f"{ms:.0f} ms · {100 * lost / len(fair):.0f}% loss"
-        if rated[1] != "great" and self.busy_line(now):
+        if style != "great" and self.busy_line(now):
             text += " · while busy"
-        return True, rated, text
+        return True, internet_rating(points, *speed_scores(self.speed_test)), (text, style)
 
     def set_points(self, found, now):
         """Store a check of the points: {id: (uptime, is something plugged in?)}.
@@ -1363,9 +1381,8 @@ def device_details(state, station, online, width, now):
 
 def internet_details(state, width, now):
     """A line with the condition of the internet connection now."""
-    up, (_, style), description = state.internet(now)
-    return [(f"{'internet':<10}", "dim"),
-            (pad(description, width - 10).rstrip(), "weak" if up is False else style)]
+    text, style = state.internet(now)[2]
+    return [(f"{'internet':<10}", "dim"), (pad(text, width - 10).rstrip(), style)]
 
 
 def speed_details(state, width, now):
@@ -1375,7 +1392,10 @@ def speed_details(state, width, now):
         return [name, ("untested" if "speed test" in state.updated else "…", "")]
     down, up, t = state.speed_test
     if down and up:
-        result = [(f"↓{down / 1e6:.0f}", "down"), (" ", ""), (f"↑{up / 1e6:.0f}", "up"),
+        rated = [internet_rating(points)[1] for points in speed_scores(state.speed_test)]
+        styles = [style if style != "great" else usual  # one that lowers the rating stands out
+                  for style, usual in zip(rated, ("down", "up"))]
+        result = [(f"↓{down / 1e6:.0f}", styles[0]), (" ", ""), (f"↑{up / 1e6:.0f}", styles[1]),
                   (" Mbps", "")]
     else:
         result = [("test failed", "")]

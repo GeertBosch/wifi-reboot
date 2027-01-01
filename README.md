@@ -90,15 +90,15 @@ Before each mesh test, `speed` puts the main router in speed test mode (`localSp
 
 In a window of at least 90 columns, the list also shows a rating for each device, such as `Great 100` or `Weak 9`. This is Google's own rating, with a number up to 100; `top` shows 100 for the few old devices to which Google gives more. For devices on a point other than the main router it is a rough guide: Google seems to cap it at a value that is the same for all points, whatever their actual speed. Wired devices have no rating and show `wired`.
 
-The rating of the internet connection is not Google's. It shows how the connection works now, not how fast it is: every 5 seconds, `top` sends one ping to the main router and to two public servers, 1.1.1.1 (Cloudflare) and 8.8.8.8 (Google), and it rates the last 2 minutes. That is about 24 rounds. A reply from either server counts.
+The rating of the internet connection is not Google's. It is the lowest of two: how the connection works now, and its speed in the last internet speed test, however old. For the first, every 5 seconds, `top` sends one ping to the main router and to two public servers, 1.1.1.1 (Cloudflare) and 8.8.8.8 (Google), and rates the last 2 minutes. That is about 24 rounds. A reply from either server counts.
 
-| Rating | Score | Extra delay | Pings lost |
-| --- | --- | --- | --- |
-| `Great` | 70 to 100 | at most 30 ms | at most 1 |
-| `OK` | 30 to 69 | at most 100 ms | at most 2 |
-| `Weak` | 1 to 29 | more | more |
+| Rating | Score | Extra delay | Pings lost | Download | Upload |
+| --- | --- | --- | --- | --- | --- |
+| `Great` | 70 to 100 | at most 30 ms | at most 1 | at least 300 Mbps | at least 30 Mbps |
+| `OK` | 30 to 69 | at most 100 ms | at most 2 | at least 30 Mbps | at least 3 Mbps |
+| `Weak` | 1 to 29 | more | more | less | less |
 
-The number is a score from 1 to 100, such as `Great 100`. Delay and loss each give a score, and the lowest counts. An extra delay of up to 10 ms without loss scores 100; 500 ms, or half the pings lost, scores 1. The extra delay is how much longer pings to the servers take than pings to the router, so slow Wi-Fi doesn't lower the rating. Both times are medians, so short spikes don't count.
+The number is a score from 1 to 100, such as `Great 100`. Each column gives a score, and the lowest counts. An extra delay of up to 10 ms, no loss, and at least 500 Mbps down and 50 up score 100; 500 ms, or half the pings lost, scores 1. Without a speed test, or if it was aborted, only the pings count. The extra delay is how much longer pings to the servers take than pings to the router, so slow Wi-Fi doesn't lower the rating. Both times are medians, so short spikes don't count.
 
 Instead of `online`, the connection shows `down` in red if the router answered three pings in a row while the servers didn't, and Google couldn't be reached either.
 
@@ -151,7 +151,7 @@ As `top` uses the mouse, selecting text takes an extra key in most terminals: ho
 In a window of at least 76 columns and 16 lines, the details are next to the histograms:
 
 - **For a device**: `device` is Google's rating of its connection, with the band, Wi-Fi generation and number of receive streams, such as `2 Rx`; if they don't fit, those are on a separate `link` line. `to device` is the measured speed from its point to the device itself, if it was tested on that point. `to router` is the measured speed between its point and the main router; devices on the main router itself have no such line. IP and MAC address, vendor, type and hostname follow as far as there is room. What Google doesn't report is left out.
-- **For the internet connection**: `internet` is how long pings take and how many were lost in the last 2 minutes, or why there is no rating. `while busy` means that the rating is below `Great` while traffic used at least half the speed of the last speed test, or 20 Mbps if there is none. `speed` is the download and upload speed in the last internet speed test, with how long ago that was if there is room. Below that, every point, with its measured speed to the main router, how long ago that was tested, how long the point has been up (`up`), and its number of devices online. In a narrow window, the age of the test is left out first, then `up`. `up` shows `down` for a point that doesn't answer. If the Mac is not on the same network, it only shows `down` for a point that Google says is offline. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
+- **For the internet connection**: `internet` is how long pings take and how many were lost in the last 2 minutes, or why there is no rating. `while busy` means that the pings rate below `Great` while traffic used at least half the speed of the last speed test, or 20 Mbps if there is none. `speed` is the download and upload speed in the last internet speed test, with how long ago that was if there is room; a speed that rates below `Great` is yellow or red. Below that, every point, with its measured speed to the main router, how long ago that was tested, how long the point has been up (`up`), and its number of devices online. In a narrow window, the age of the test is left out first, then `up`. `up` shows `down` for a point that doesn't answer. If the Mac is not on the same network, it only shows `down` for a point that Google says is offline. `+wired` means that something is plugged into the point, according to its own status page. Wired devices are not in the number, and a switch or a cable to another point counts as well.
 
 The speeds to the main router come from the last `./wifi-reboot speed --mesh` or `--point`, and the speed of the internet connection from the last test Google has stored, such as by `./wifi-reboot speed --internet`. If that test was aborted, it shows `test failed`. `top` shows new results within about a minute.
 
